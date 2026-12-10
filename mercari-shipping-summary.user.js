@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.8.1
+// @version 1.9.0
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.8.1';
+var SCRIPT_VERSION = '1.9.0';
 
 function loadStore() {
 try {
@@ -45,6 +45,17 @@ if (!ad) return '';
 var body = ((ad.state && ad.state.name) || '') + (ad.city || '') + (ad.address1 || '') + (ad.address2 ? ' ' + ad.address2 : '');
 if (!body) return '';
 return (ad.zipCode ? '〒' + fmtZip(ad.zipCode) + ' ' : '') + body;
+}
+// お届け先の氏名（姓 名）。匿名配送などで無ければ空
+function nameFromNode(node) {
+var fn = (node.primaryShippingAddress && node.primaryShippingAddress.fullName)
+|| (node.shippingSegments && node.shippingSegments[0] && node.shippingSegments[0].fullName);
+var nm = fn ? [fn.lastName, fn.firstName].filter(Boolean).join(' ') : '';
+if (!nm && node.shipping && node.shipping.shippingAddress) {
+var sa = node.shipping.shippingAddress;
+nm = [sa.lastName, sa.firstName].filter(Boolean).join(' ');
+}
+return nm.trim();
 }
 function productsFromNode(node) {
 var qty = {};
@@ -81,6 +92,8 @@ var dest = addrFromNode(node);
 if (dest) { o.dest = dest; o.destHidden = false; }
 else if (!o.dest && 'primaryShippingAddress' in node) o.destHidden = true; // らくらくメルカリ便（匿名配送）・支払い待ちなど
 if (!o.buyer && node.customerInfo && node.customerInfo.nickname) o.buyer = node.customerInfo.nickname;
+var nm = nameFromNode(node);
+if (nm) o.name = nm;
 if (node.openedAt) o.openedAt = node.openedAt;
 store.orders[orderId] = o;
 return true;
@@ -155,6 +168,7 @@ else if (t.indexOf('注文商品') >= 0) col.items = i;
 else if (t.indexOf('発送状況') >= 0) col.shipping = i;
 else if (t.indexOf('配送方法') >= 0) col.method = i;
 else if (t.indexOf('お届け先') >= 0 || t === '住所') col.dest = i;
+else if (t === '氏名') col.name = i;
 else if (t.indexOf('ステータス') >= 0) col.status = i;
 });
 if (col.order === undefined) return 0;
@@ -184,6 +198,10 @@ o.qty = qm? parseInt(qm[1], 10): 1;
 } else if (!o.qty) { o.qty = 1;}
 o.shipping = col.shipping!== undefined? txt(tds[col.shipping]): (o.shipping || '');
 o.method = col.method!== undefined? txt(tds[col.method]): (o.method || '');
+if (col.name!== undefined) {
+var nmt = txt(tds[col.name]);
+if (nmt && nmt!== '-') o.name = nmt;
+}
 if (col.dest!== undefined) {
 var d = txt(tds[col.dest]);
 if (d && d!== '-') { o.dest = d.replace(/〒\s+/, '〒'); o.destHidden = false; }
@@ -370,15 +388,21 @@ function destLabel(g) {
 return g.items.every(function (o) { return o.destHidden; }) ? 'お届け先 非表示（匿名配送・支払い待ちなど）' : 'お届け先 未取得';
 }
 
+// ニックネームの横にお届け先の氏名（例：hiro（三浦 英広））
+function buyerLabel(g) {
+return g.buyer + (g.names && g.names.length ? '（' + g.names.join('・') + '）' : '');
+}
+
 function groupByBuyer(list) {
 var groups = {};
 list.forEach(function (o) {
 var key = (o.buyer || '不明') + '｜' + (o.dest || '');
-if (!groups[key]) groups[key] = { buyer: o.buyer || '不明', dest: o.dest || '', orders: 0, qty: 0, amount: 0, methods: {}, items: []};
+if (!groups[key]) groups[key] = { buyer: o.buyer || '不明', dest: o.dest || '', orders: 0, qty: 0, amount: 0, methods: {}, items: [], names: []};
 var g = groups[key];
 g.orders++; g.qty += o.qty || 1; g.amount += o.amount || 0;
 if (o.method) g.methods[o.method] = true;
 g.items.push(o);
+if (o.name && g.names.indexOf(o.name) < 0) g.names.push(o.name);
 });
 // 注文が早い順：グループ内は古い注文から、グループはいちばん古い注文の順
 return Object.keys(groups).map(function (k) {
@@ -395,7 +419,7 @@ var totalQty = list.reduce(function (s, o) { return s + (o.qty || 1);}, 0);
 var totalAmt = list.reduce(function (s, o) { return s + (o.amount || 0);}, 0);
 var lines = ['' + list.length + '件・' + totalQty + '個・' + yen(totalAmt)];
 groups.forEach(function (g) {
-lines.push('・' + g.buyer + (g.dest? '（' + g.dest + '）': '') + '：' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '　配送方法：' + Object.keys(g.methods).join('、'));
+lines.push('・' + buyerLabel(g) + (g.dest? '（' + g.dest + '）': '') + '：' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '　配送方法：' + Object.keys(g.methods).join('、'));
 g.items.forEach(function (o) {
 lines.push('　　- ［' + ageText(ageInfo(o)) + '］ ' + o.date + ' ' + o.id + ' ' + (o.products? o.products.join(' / '): '商品名未取得') + ' ×' + (o.qty || 1) + ' ' + yen(o.amount) + ' ' + (o.shipping || '') + ' ' + (o.method || ''));
 });
@@ -447,7 +471,7 @@ html += '<div style="margin-top:8px;">発送待ちの注文が読み取れてい
 } else {
 html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-size:14px;"><thead><tr>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">経過（注文が早い順）</th>'
-+ '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">購入者</th>'
++ '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">購入者（氏名）</th>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">お届け先</th>'
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">件数</th>'
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">個数</th>'
@@ -456,7 +480,7 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-
 groups.forEach(function (g, gi) {
 var ga = groupAge(g);
 html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:4px;border-bottom:1px solid #eee;' + ageEdge(ga) + ageCellBg(ga) + '">' + ageBar(ga) + '</td>'
-+ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.buyer) + '</td>'
++ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(buyerLabel(g)) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.dest || (destState.running? 'お届け先を取得中…': destLabel(g))) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.qty + '</td>'
@@ -524,7 +548,7 @@ var html = '<div style="display:flex;justify-content:space-between;align-items:c
 + '<button type="button" data-ms="close-full" style="padding:10px 18px;cursor:pointer;font-size:16px;">✕ 閉じる</button></div>';
 html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-size:16px;"><thead><tr>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">経過（注文が早い順）</th>'
-+ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">購入者</th>'
++ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">購入者（氏名）</th>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送先</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">件数</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">個数</th>'
@@ -534,7 +558,7 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-
 groups.forEach(function (g, gi) {
 var ga = groupAge(g);
 html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;' + ageEdge(ga) + ageCellBg(ga) + '">' + ageBar(ga, true) + '</td>'
-+ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(g.buyer) + '</td>'
++ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(buyerLabel(g)) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(g.dest || destLabel(g)) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.qty + '</td>'
@@ -640,7 +664,7 @@ var html = '<div class="head"><b>発送待ちリスト</b>' + dateStr + '　' + 
 html += '<table class="colhead">' + PRINT_COLS + '<thead><tr><th class="ck">✓</th><th>経過</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr></thead></table>';
 groups.forEach(function (g, gi) {
 html += '<div class="grp"><table>' + PRINT_COLS + '<thead>'
-+ '<tr class="gh"><th colspan="6" style="background:' + PRINT_HATCHES[gi % PRINT_HATCHES.length] + ';"><span class="lbl">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（' + escapeHtml(destLabel(g)) + '）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</span></th></tr>'
++ '<tr class="gh"><th colspan="6" style="background:' + PRINT_HATCHES[gi % PRINT_HATCHES.length] + ';"><span class="lbl">' + escapeHtml(buyerLabel(g)) + (g.dest ? '　' + escapeHtml(g.dest) : '　（' + escapeHtml(destLabel(g)) + '）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</span></th></tr>'
 + '</thead><tbody>';
 g.items.forEach(function (o) {
 var name = (o.products && o.products.length) ? o.products.join(' / ') : (o.product || '');
