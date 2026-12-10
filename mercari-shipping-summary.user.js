@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.7.1
+// @version 1.8.0
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.7.1';
+var SCRIPT_VERSION = '1.8.0';
 
 function loadStore() {
 try {
@@ -81,6 +81,7 @@ var dest = addrFromNode(node);
 if (dest) { o.dest = dest; o.destHidden = false; }
 else if (!o.dest && 'primaryShippingAddress' in node) o.destHidden = true; // らくらくメルカリ便（匿名配送）・支払い待ちなど
 if (!o.buyer && node.customerInfo && node.customerInfo.nickname) o.buyer = node.customerInfo.nickname;
+if (node.openedAt) o.openedAt = node.openedAt;
 store.orders[orderId] = o;
 return true;
 }
@@ -297,6 +298,69 @@ return !o.closed && o.shipping!== '発送済み' && o.status!== '発送済み';
 });
 }
 
+// ---- 注文からの経過日数と発送期限 ----
+// 注文日を0日目として数える（日付が変わると1日進む）。期限は商品の「発送までの日数」の上限日
+// （初期値3日＝「2〜3日で発送」。パネルで2日・3日・7日に変えられる）。支払い待ちは期限の対象外。
+var DEADLINE_CHOICES = [2, 3, 7];
+function deadlineDays() {
+var d = parseInt(store.deadlineDays, 10);
+return DEADLINE_CHOICES.indexOf(d) >= 0 ? d : 3;
+}
+function orderTime(o) {
+if (o && o.openedAt) return o.openedAt * 1000;
+var m = String((o && o.date) || '').match(/(\d{4})\/(\d{1,2})\/(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?/);
+return m ? new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)).getTime() : Infinity;
+}
+function daysSince(o) {
+var t = orderTime(o);
+if (!isFinite(t)) return null;
+var a = new Date(t); a.setHours(0, 0, 0, 0);
+var b = new Date(); b.setHours(0, 0, 0, 0);
+return Math.max(0, Math.round((b - a) / 86400000));
+}
+// level: 0=余裕 1=期限の前日 2=期限当日 3=期限超過
+function ageInfo(o) {
+var days = daysSince(o);
+if (days == null) return null;
+var dl = deadlineDays();
+var unpaid = /支払い待ち/.test((o && o.status) || '');
+var level = unpaid ? 0 : days > dl ? 3 : days === dl ? 2 : days === dl - 1 ? 1 : 0;
+var mark = unpaid ? '支払い待ち' : level === 3 ? '⛔ 期限超過（' + (days - dl) + '日）' : level === 2 ? '🔴 今日が期限' : level === 1 ? '⚠ 期限まであと1日' : '';
+return { days: days, level: level, mark: mark, unpaid: unpaid };
+}
+var AGE_COLORS = ['#43a047', '#f9a825', '#e53935', '#8e0000'];
+var AGE_TEXT = ['#2e7d32', '#9a5b00', '#c62828', '#8e0000'];
+var AGE_BG = ['#ffffff', '#fff3c4', '#ffe0e0', '#ffcdd2'];
+// 経過の列はグループの色に関係なく白（期限が近いものは薄い黄・赤）にして読みやすくする
+function ageCellBg(info) { return 'background:' + (info && !info.unpaid ? AGE_BG[info.level] : '#ffffff') + ';'; }
+function ageTextColor(info) { return !info ? '#999' : info.unpaid ? '#757575' : AGE_TEXT[info.level]; }
+function ageColor(info) { return !info ? '#999' : info.unpaid ? '#9e9e9e' : AGE_COLORS[info.level]; }
+function ageText(info) { return info ? info.days + '日目' + (info.mark ? ' ' + info.mark : '') : '日付不明'; }
+// 0日目〜7日目を長さで表すバー（8日目以降は満タン）
+function ageBar(info, big) {
+if (!info) return '<span style="color:#999;font-size:12px;">日付不明</span>';
+var pct = Math.min(info.days + 1, 8) / 8 * 100;
+var color = ageColor(info);
+var h = big ? 12 : 10;
+return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:' + (big ? 190 : 150) + 'px;">'
++ '<div style="flex:1;min-width:70px;background:rgba(0,0,0,.1);border-radius:4px;height:' + h + 'px;"><div style="width:' + pct + '%;background:' + color + ';height:' + h + 'px;border-radius:4px;"></div></div>'
++ '<span style="white-space:nowrap;font-size:' + (big ? 14 : 12) + 'px;font-weight:bold;color:' + ageTextColor(info) + ';">' + info.days + '日目</span>'
++ (info.mark ? '<span style="white-space:nowrap;font-size:' + (big ? 13 : 12) + 'px;font-weight:bold;color:' + ageTextColor(info) + ';">' + escapeHtml(info.mark) + '</span>' : '')
++ '</div>';
+}
+// グループ内でいちばん期限が迫っている注文
+function groupAge(g) {
+var best = null;
+g.items.forEach(function (o) {
+var a = ageInfo(o);
+if (a && (!best || a.level > best.level || (a.level === best.level && a.days > best.days))) best = a;
+});
+return best;
+}
+function ageEdge(info) {
+return info && info.level >= 1 ? 'border-left:6px solid ' + ageColor(info) + ';' : 'border-left:6px solid transparent;';
+}
+
 var GROUP_COLORS = ['#ffccbc', '#90caf9', '#a5d6a7', '#ce93d8', '#fff59d', '#80cbc4', '#ef9a9a', '#9fa8da', '#c5e1a5', '#81d4fa'];
 function groupColor(g, idx) {
 return GROUP_COLORS[(idx || 0) % GROUP_COLORS.length];
@@ -316,8 +380,13 @@ g.orders++; g.qty += o.qty || 1; g.amount += o.amount || 0;
 if (o.method) g.methods[o.method] = true;
 g.items.push(o);
 });
-return Object.keys(groups).map(function (k) { return groups[k];})
-.sort(function (a, b) { return b.amount - a.amount;});
+// 注文が早い順：グループ内は古い注文から、グループはいちばん古い注文の順
+return Object.keys(groups).map(function (k) {
+var g = groups[k];
+g.items.sort(function (a, b) { return orderTime(a) - orderTime(b); });
+g.firstTime = g.items.length ? orderTime(g.items[0]) : Infinity;
+return g;
+}).sort(function (a, b) { return (a.firstTime - b.firstTime) || (b.amount - a.amount); });
 }
 
 function summaryText(list) {
@@ -328,7 +397,7 @@ var lines = ['' + list.length + '件・' + totalQty + '個・' + yen(totalAmt)];
 groups.forEach(function (g) {
 lines.push('・' + g.buyer + (g.dest? '（' + g.dest + '）': '') + '：' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '　配送方法：' + Object.keys(g.methods).join('、'));
 g.items.forEach(function (o) {
-lines.push('　　- ' + o.date + ' ' + o.id + ' ' + (o.products? o.products.join(' / '): '商品名未取得') + ' ×' + (o.qty || 1) + ' ' + yen(o.amount) + ' ' + (o.shipping || '') + ' ' + (o.method || ''));
+lines.push('　　- ［' + ageText(ageInfo(o)) + '］ ' + o.date + ' ' + o.id + ' ' + (o.products? o.products.join(' / '): '商品名未取得') + ' ×' + (o.qty || 1) + ' ' + yen(o.amount) + ' ' + (o.shipping || '') + ' ' + (o.method || ''));
 });
 });
 return lines.join('\n');
@@ -360,6 +429,16 @@ html += '<div style="margin-top:8px;color:#b26a00;">お届け先を取得でき�
 } else if (list.length && destState.finished) {
 html += '<div style="margin-top:8px;color:#2a7d2a;">お届け先の取得が完了しました（100%）' + (function () { var h = list.filter(function (o) { return !o.dest && o.destHidden; }).length; return h ? '　※' + h + '件はメルカリ側で住所が非表示（らくらくメルカリ便の匿名配送・支払い待ちなど）' : ''; })() + '</div>';
 }
+var lv = [0, 0, 0, 0];
+list.forEach(function (o) { var a = ageInfo(o); if (a) lv[a.level]++; });
+html += '<div style="margin-top:8px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
++ (lv[3] ? '<span style="background:' + AGE_BG[3] + ';color:' + AGE_TEXT[3] + ';font-weight:bold;padding:2px 8px;border-radius:4px;">⛔ 期限超過 ' + lv[3] + '件</span>' : '')
++ (lv[2] ? '<span style="background:' + AGE_BG[2] + ';color:' + AGE_TEXT[2] + ';font-weight:bold;padding:2px 8px;border-radius:4px;">🔴 今日が期限 ' + lv[2] + '件</span>' : '')
++ (lv[1] ? '<span style="background:' + AGE_BG[1] + ';color:' + AGE_TEXT[1] + ';font-weight:bold;padding:2px 8px;border-radius:4px;">⚠ 期限まであと1日 ' + lv[1] + '件</span>' : '')
++ (!lv[1] && !lv[2] && !lv[3] && list.length ? '<span style="color:#2a7d2a;">期限が迫っている注文はありません</span>' : '')
++ '<label style="font-size:12px;color:#555;">発送期限：<select data-ms="deadline" style="font-size:12px;">'
++ [[2, '1〜2日で発送'], [3, '2〜3日で発送'], [7, '4〜7日で発送']].map(function (c) { return '<option value="' + c[0] + '"' + (deadlineDays() === c[0] ? ' selected' : '') + '>' + c[0] + '日目まで（' + c[1] + '）</option>'; }).join('')
++ '</select></label><span style="font-size:12px;color:#888;">注文日を0日目として数えた目安</span></div>';
 if (inProgress.length) {
 html += '<div style="background:#fff3cd;padding:6px 8px;border-radius:4px;margin-top:8px;">⚠️ 配送手続き中の注文が ' + inProgress.length + '件あります（' + inProgress.map(function (o) { return o.id;}).join('、') + '）。二重発送に注意してください。</div>';
 }
@@ -367,6 +446,7 @@ if (!list.length) {
 html += '<div style="margin-top:8px;">発送待ちの注文が読み取れていません。発送待ちフィルターで一覧を開いてください。</div>';
 } else {
 html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-size:14px;"><thead><tr>'
++ '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">経過（注文が早い順）</th>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">購入者</th>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">お届け先</th>'
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">件数</th>'
@@ -374,7 +454,9 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">金額</th>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">配送方法</th></tr></thead><tbody>';
 groups.forEach(function (g, gi) {
-html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.buyer) + '</td>'
+var ga = groupAge(g);
+html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:4px;border-bottom:1px solid #eee;' + ageEdge(ga) + ageCellBg(ga) + '">' + ageBar(ga) + '</td>'
++ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.buyer) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.dest || (destState.running? 'お届け先を取得中…': destLabel(g))) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.qty + '</td>'
@@ -397,6 +479,8 @@ panel.innerHTML = html;
 table.parentElement.insertBefore(panel, table);
 
 panel.querySelector('[data-ms="fullscreen"]').addEventListener('click', openFullscreen);
+var dlSel = panel.querySelector('[data-ms="deadline"]');
+if (dlSel) dlSel.addEventListener('change', function () { store.deadlineDays = parseInt(dlSel.value, 10); saveStore(store); render(); });
 var destBtn = panel.querySelector('[data-ms="dest"]');
 if (destBtn) destBtn.addEventListener('click', function () { fetchDestinations(true); });
 panel.querySelector('[data-ms="pages"]').addEventListener('click', loadAllPages);
@@ -409,7 +493,7 @@ navigator.clipboard.writeText(t).then(function () { setMsg('コピーしまし�
 });
 panel.querySelector('[data-ms="clear"]').addEventListener('click', function () {
 if (confirm('保存した注文データを消しますか？')) {
-store = { orders: {}}; saveStore(store); render();
+store = { orders: {}, deadlineDays: store.deadlineDays }; saveStore(store); render();
 }
 });
 }
@@ -439,6 +523,7 @@ var html = '<div style="display:flex;justify-content:space-between;align-items:c
 + '<div style="color:#666;">' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + '　' + new Date().toLocaleString('ja-JP') + '時点の読み取り</div></div>'
 + '<button type="button" data-ms="close-full" style="padding:10px 18px;cursor:pointer;font-size:16px;">✕ 閉じる</button></div>';
 html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-size:16px;"><thead><tr>'
++ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">経過（注文が早い順）</th>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">購入者</th>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送先</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">件数</th>'
@@ -447,14 +532,18 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送方法</th>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">発送手続き</th></tr></thead><tbody>';
 groups.forEach(function (g, gi) {
-html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(g.buyer) + '</td>'
+var ga = groupAge(g);
+html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;' + ageEdge(ga) + ageCellBg(ga) + '">' + ageBar(ga, true) + '</td>'
++ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(g.buyer) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(g.dest || destLabel(g)) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.qty + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + yen(g.amount) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(Object.keys(g.methods).join('、')) + '</td><td style="border-bottom:1px solid #ddd;"></td></tr>';
 g.items.forEach(function (o) {
-html += '<tr><td style="padding:6px 8px 6px 24px;border-bottom:1px solid #eee;color:#555;font-size:14px;" colspan="2">' + escapeHtml(o.date + '　' + o.id + '　' + (o.products ? o.products.join(' / ') : '')) + '</td>'
+var oa = ageInfo(o);
+html += '<tr style="' + (oa && oa.level >= 1 && !oa.unpaid ? 'background:' + AGE_BG[oa.level] + ';' : '') + '"><td style="padding:6px 8px;border-bottom:1px solid #eee;' + ageEdge(oa) + '">' + ageBar(oa) + '</td>'
++ '<td style="padding:6px 8px 6px 24px;border-bottom:1px solid #eee;color:#555;font-size:14px;" colspan="2">' + escapeHtml(o.date + '　' + o.id + '　' + (o.products ? o.products.join(' / ') : '')) + '</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">1</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">' + (o.qty || 1) + '</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">' + yen(o.amount) + '</td>'
@@ -530,12 +619,12 @@ var html = '<h1>発送待ちリスト</h1><div class="sub">' + dateStr + '　' +
 var PRINT_COLORS = ['#fff0e6', '#e3f0fd', '#e6f4e7', '#f5e8f7', '#fffde0', '#e0f2f1', '#fde8e8', '#e8eaf6', '#f1f8e3', '#e1f5fe'];
 groups.forEach(function (g, gi) {
 html += '<table><thead>'
-+ '<tr class="gh"><th colspan="5" style="background-color:' + PRINT_COLORS[gi % PRINT_COLORS.length] + ';">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（' + destLabel(g) + '）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</th></tr>'
-+ '<tr class="ch"><th class="ck">✓</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr>'
++ '<tr class="gh"><th colspan="6" style="background-color:' + PRINT_COLORS[gi % PRINT_COLORS.length] + ';">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（' + destLabel(g) + '）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</th></tr>'
++ '<tr class="ch"><th class="ck">✓</th><th>経過</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr>'
 + '</thead><tbody>';
 g.items.forEach(function (o) {
 var name = (o.products && o.products.length) ? o.products.join(' / ') : (o.product || '');
-html += '<tr><td class="ck">□</td><td>' + escapeHtml(name) + '</td><td class="num">' + (o.qty || 1) + '</td><td class="num">' + yen(o.amount || 0) + '</td><td>' + escapeHtml(o.method || '') + '</td></tr>';
+html += '<tr><td class="ck">□</td><td style="white-space:nowrap;' + (function () { var a = ageInfo(o); return a && a.level >= 2 ? 'font-weight:bold;' : ''; })() + '">' + escapeHtml(ageText(ageInfo(o))) + '</td><td>' + escapeHtml(name) + '</td><td class="num">' + (o.qty || 1) + '</td><td class="num">' + yen(o.amount || 0) + '</td><td>' + escapeHtml(o.method || '') + '</td></tr>';
 });
 html += '</tbody></table>';
 });
