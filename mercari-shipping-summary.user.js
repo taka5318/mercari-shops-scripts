@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.9.0
+// @version 1.6.4
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
-// @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
+// @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。お届け先タブを開かなくても、裏でお届け先タブを読み込んで住所を自動取得します。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
 // @author Muse
 // @match https://mercari-shops.com/seller/shops/*/orders*
 // @grant none
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.9.0';
+var SCRIPT_VERSION = '1.6.4';
 
 function loadStore() {
 try {
@@ -29,100 +29,6 @@ function saveStore(s) {
 try { localStorage.setItem(STORE_KEY, JSON.stringify(s));} catch (e) {}
 }
 var store = loadStore();
-
-// ---- 注文一覧の表が持っている注文データから、商品名・数量・お届け先を読む ----
-// 表を描いている画面部品（React）に、サイトが受け取った注文データ（data[i].order）が渡されている。
-// 表示中の画面から読むだけなので、起動の順番に左右されず、追加の通信や外部送信もしない。
-// （注文詳細ページのHTMLには中身が無く、サイトの通信は起動時に保持されるため横から読めない）
-function fmtZip(z) {
-z = String(z || '').replace(/[^\d]/g, '');
-return z.length === 7 ? z.slice(0, 3) + '-' + z.slice(3) : z;
-}
-function addrFromNode(node) {
-var a = node && (node.primaryShippingAddress || (node.shippingSegments && node.shippingSegments[0]));
-var ad = a && a.address;
-if (!ad) return '';
-var body = ((ad.state && ad.state.name) || '') + (ad.city || '') + (ad.address1 || '') + (ad.address2 ? ' ' + ad.address2 : '');
-if (!body) return '';
-return (ad.zipCode ? '〒' + fmtZip(ad.zipCode) + ' ' : '') + body;
-}
-// お届け先の氏名（姓 名）。匿名配送などで無ければ空
-function nameFromNode(node) {
-var fn = (node.primaryShippingAddress && node.primaryShippingAddress.fullName)
-|| (node.shippingSegments && node.shippingSegments[0] && node.shippingSegments[0].fullName);
-var nm = fn ? [fn.lastName, fn.firstName].filter(Boolean).join(' ') : '';
-if (!nm && node.shipping && node.shipping.shippingAddress) {
-var sa = node.shipping.shippingAddress;
-nm = [sa.lastName, sa.firstName].filter(Boolean).join(' ');
-}
-return nm.trim();
-}
-function productsFromNode(node) {
-var qty = {};
-(node.shippingSegments || []).forEach(function (seg) {
-(seg.orderProducts || []).forEach(function (p) {
-var k = (p.name || '') + '|' + ((p.variant && p.variant.name) || '');
-qty[k] = (qty[k] || 0) + (p.quantity || 0);
-});
-});
-var items = [];
-(node.orderProducts || []).forEach(function (p) {
-if (!p || !p.name) return;
-var v = p.variant && p.variant.name ? '（' + p.variant.name + '）' : '';
-var q = p.quantity || qty[p.name + '|' + ((p.variant && p.variant.name) || '')] || 0;
-if (!items.some(function (it) { return it.label === p.name + v; })) items.push({ label: p.name + v, q: q });
-});
-// 注文全体の個数は明細側で「×個数」と出すので、商品が2種類以上のときだけ商品ごとの個数を付ける
-return items.map(function (it) { return it.label + (items.length > 1 && it.q > 1 ? ' ×' + it.q : ''); });
-}
-function ingestOrderNode(node) {
-if (!node || !node.id || !(node.orderProducts || node.primaryShippingAddress)) return false;
-var orderId = 'order_' + node.id;
-var waiting = !node.status || node.status === 'STATUS_WAITING_SHIPPING' || node.status === 'STATUS_WAITING_PAYMENT';
-if (!waiting) {
-// 発送済み・キャンセルなど。保存済みなら発送待ちから外す。新しくは追加しない
-if (store.orders[orderId]) { store.orders[orderId].closed = true; return true; }
-return false;
-}
-var o = store.orders[orderId] || { id: orderId };
-o.closed = false;
-var names = productsFromNode(node);
-if (names.length) o.products = names;
-var dest = addrFromNode(node);
-if (dest) { o.dest = dest; o.destHidden = false; }
-else if (!o.dest && 'primaryShippingAddress' in node) o.destHidden = true; // らくらくメルカリ便（匿名配送）・支払い待ちなど
-if (!o.buyer && node.customerInfo && node.customerInfo.nickname) o.buyer = node.customerInfo.nickname;
-var nm = nameFromNode(node);
-if (nm) o.name = nm;
-if (node.openedAt) o.openedAt = node.openedAt;
-store.orders[orderId] = o;
-return true;
-}
-function reactDataOfTable(table) {
-if (!table) return null;
-var keys = Object.keys(table);
-var fk = null;
-for (var i = 0; i < keys.length; i++) { if (keys[i].indexOf('__reactFiber$') === 0) { fk = keys[i]; break; } }
-var f = fk ? table[fk] : null;
-for (var d = 0; f && d < 30; d++, f = f.return) {
-var p = f.memoizedProps;
-if (p && Array.isArray(p.data) && p.data.length && p.data[0] && p.data[0].order && p.data[0].order.id) return p.data;
-}
-return null;
-}
-function ingestFromPage() {
-var data = null;
-try { data = reactDataOfTable(ordersTable()); } catch (e) {}
-if (!data) return 0;
-var n = 0, seen = {};
-data.forEach(function (row) {
-var node = row && row.order;
-if (!node || seen[node.id]) return;
-seen[node.id] = true;
-try { if (ingestOrderNode(node)) n++; } catch (e) {}
-});
-return n;
-}
 
 function txt(el) { return (el && el.textContent? el.textContent: '').replace(/\s+/g, ' ').trim();}
 function yen(n) { return '￥' + Number(n || 0).toLocaleString('ja-JP');}
@@ -137,23 +43,10 @@ var m = location.pathname.match(/\/seller\/shops\/([^\/]+)\//);
 return m? m[1]: '';
 }
 
-// 注文一覧の表（このスクリプトのパネル・全画面・印刷用の表は除く）
-function ordersTable(doc) {
-var tables = (doc || document).querySelectorAll('table');
-for (var i = 0; i < tables.length; i++) {
-if (!tables[i].closest('#' + PANEL_ID + ', #ms-shipping-fullscreen, #mss-print-root')) return tables[i];
-}
-return null;
-}
-function firstRow(cell) {
-var t = ordersTable();
-return t ? t.querySelector('tbody tr' + (cell ? ' ' + cell : '')) : null;
-}
-
 // ---- parse the orders table on the current page ----
 function parseTable(doc) {
 doc = doc || document;
-var table = ordersTable(doc);
+var table = doc.querySelector('table');
 if (!table) return 0;
 var ths = Array.prototype.slice.call(table.querySelectorAll('thead th'));
 if (!ths.length) ths = Array.prototype.slice.call(table.querySelectorAll('tr th'));
@@ -167,8 +60,7 @@ else if (t.indexOf('購入金額') >= 0) col.amount = i;
 else if (t.indexOf('注文商品') >= 0) col.items = i;
 else if (t.indexOf('発送状況') >= 0) col.shipping = i;
 else if (t.indexOf('配送方法') >= 0) col.method = i;
-else if (t.indexOf('お届け先') >= 0 || t === '住所') col.dest = i;
-else if (t === '氏名') col.name = i;
+else if (t.indexOf('お届け先') >= 0) col.dest = i;
 else if (t.indexOf('ステータス') >= 0) col.status = i;
 });
 if (col.order === undefined) return 0;
@@ -198,21 +90,14 @@ o.qty = qm? parseInt(qm[1], 10): 1;
 } else if (!o.qty) { o.qty = 1;}
 o.shipping = col.shipping!== undefined? txt(tds[col.shipping]): (o.shipping || '');
 o.method = col.method!== undefined? txt(tds[col.method]): (o.method || '');
-if (col.name!== undefined) {
-var nmt = txt(tds[col.name]);
-if (nmt && nmt!== '-') o.name = nmt;
-}
 if (col.dest!== undefined) {
 var d = txt(tds[col.dest]);
-if (d && d!== '-') { o.dest = d.replace(/〒\s+/, '〒'); o.destHidden = false; }
-else if (d === '-' && !o.dest) o.destHidden = true; // メルカリ側で住所が「-」（らくらくメルカリ便の匿名配送・支払い待ちなど）
+if (d && d!== '-') o.dest = d;
 }
 o.updatedAt = new Date().toISOString().slice(0, 10);
 store.orders[orderId] = o;
 n++;
 });
-// 商品名・数量・お届け先は表の画面部品が持つ注文データから補う
-if (doc === document) ingestFromPage();
 saveStore(store);
 return n;
 }
@@ -220,88 +105,95 @@ return n;
 // ---- fetch destinations without opening the shipping tab ----
 // お届け先タブのページを隠れたiframeで裏読みし、注文番号で照合して住所を入れる。
 // iframeの中でもこのスクリプトが動くので、入れ子にならないよう init() 側で止める。
-var destState = { running: false, finished: false, done: 0, todo: 0, failed: 0 };
+var destState = { running: false, finished: false, attempts: 0 };
 function destProgress() {
 var list = waitingOrders();
 var total = list.length;
-var got = list.filter(function (o) { return !!o.dest || !!o.destHidden;}).length;
+var got = list.filter(function (o) { return !!o.dest;}).length;
 return { got: got, total: total, pct: total? Math.round(got / total * 100): 100 };
 }
-// お届け先の自動取得:
-// メルカリShopsは X-Frame-Options: DENY でiframeに入れられず、注文詳細のHTMLにも住所は入っていない
-// （画面はブラウザ側で組み立てる）。そこで、この画面の「お届け先」タブを一時的に開いて表を読み、
-// 全ページ読み終えたら「基本情報」タブへ戻す。
-function findTab(name) {
-var els = document.querySelectorAll('[role="tab"], button');
-for (var i = 0; i < els.length; i++) { if (txt(els[i]) === name) return els[i]; }
-return null;
-}
-function tableHeaders() {
-var t = ordersTable();
+function extractAddr(t) {
 if (!t) return '';
-return Array.prototype.map.call(t.querySelectorAll('thead th'), function (th) { return txt(th); }).join('|');
+t = String(t).replace(/\s+/g, ' ');
+var m = t.match(/〒\s*(\d{3}-\d{4})\s+(.{4,90})/);
+if (m) {
+var rest = m[2].split(/電話番号|電話/)[0].replace(/\s*\d{10,11}\s*$/, '').trim();
+if (/(都|道|府|県)/.test(rest)) return '〒' + m[1] + ' ' + rest;
 }
-async function waitFor(fn, ms) {
-for (var w = 0; w < ms / 250; w++) {
-try { if (fn()) return true; } catch (e) {}
-await sleep(250);
+var m2 = t.match(/((?:北海道|東京都|京都府|大阪府|[^\s]{2,3}県)[^\s]{2,50}?(?:市|区|町|村)[^\s]{0,40})/);
+if (m2) return m2[1].trim();
+return '';
 }
-return false;
+
+function destFromDoc(doc) {
+if (!doc) return '';
+var els = doc.querySelectorAll('div,section,td,dd,dt,li,p,span,h2,h3');
+for (var i = 0; i < els.length; i++) {
+if (els[i].children.length === 0 && txt(els[i]) === '配送先住所') {
+var c = els[i].parentElement;
+for (var up = 0; up < 3 && c; up++) {
+var a = extractAddr(txt(c));
+if (a) return a;
+c = c.parentElement;
 }
-function isShippingTable() { return /住所/.test(tableHeaders()) && !!firstRow('td'); }
-function isBasicTable() { return /購入者/.test(tableHeaders()) && !!firstRow('td'); }
+}
+}
+return '';
+}
+
+function loadIframe(url) {
+return new Promise(function (resolve) {
+var iframe = document.createElement('iframe');
+iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
+iframe.src = url;
+document.body.appendChild(iframe);
+var done = false;
+function finish() {
+if (done) return; done = true;
+resolve(iframe);
+}
+iframe.addEventListener('load', function () { setTimeout(finish, 500); });
+setTimeout(finish, 12000);
+});
+}
 
 async function fetchDestinations(force) {
 if (destState.running) return;
 if (destState.finished && !force) return;
-var p0 = destProgress();
-if (!force && p0.total && p0.got >= p0.total) { destState.finished = true; render(); return; }
 destState.finished = false;
 destState.running = true;
-destState.done = 0;
-destState.todo = 0;
 render();
-var switched = false;
 try {
-if (!isShippingTable()) {
-var tab = findTab('お届け先');
-if (!tab) throw new Error('お届け先タブが見つかりません');
-tab.click();
-switched = true;
-if (!(await waitFor(isShippingTable, 15000))) throw new Error('お届け先の表が出ませんでした');
-}
-// 1ページ目から最後まで読む（最大10ページ）
-for (var pg = 0; pg < 10; pg++) {
-parseTable();
-destState.done = pg + 1;
+// 第1段階: お届け先タブの一覧を裏で読んで一括取得
+var params = new URLSearchParams(location.search);
+params.set('displayMode', 'shipping');
+if (!params.get('shopId')) params.set('shopId', shopIdFromUrl());
+var listUrl = location.origin + location.pathname + '?' + params.toString();
+for (var a = 0; a < 2; a++) {
+var p0 = destProgress();
+if (p0.total && p0.got >= p0.total) break;
+var f1 = await loadIframe(listUrl);
+await sleep(2500);
+try { if (f1.contentDocument) parseTable(f1.contentDocument); } catch (e) {}
+try { f1.remove(); } catch (e) {}
 render();
-var next = document.querySelector('button[aria-label="Next page"]');
-if (!next || next.disabled) break;
-var before = txt(firstRow());
-next.click();
-var changed = await waitFor(function () {
-var now = txt(firstRow());
-return now && now !== before;
-}, 8000);
-if (!changed) break;
 }
-parseTable();
-// 1ページ目に戻す
-for (var bk = 0; bk < 10; bk++) {
-var prev = document.querySelector('button[aria-label="Previous page"]');
-if (!prev || prev.disabled) break;
-var beforeBk = txt(firstRow());
-prev.click();
-if (!(await waitFor(function () { var now = txt(firstRow()); return now && now !== beforeBk; }, 8000))) break;
+// 第2段階: 残りは注文詳細ページを1件ずつ開いて「配送先住所」を読む
+var shopId = shopIdFromUrl();
+var targets = waitingOrders().filter(function (o) { return !o.dest; });
+for (var i = 0; i < targets.length; i++) {
+var o = targets[i];
+var f2 = await loadIframe('/seller/shops/' + shopId + '/orders/' + o.id.replace(/^order_/, ''));
+var dest = '';
+for (var w = 0; w < 12 && !dest; w++) {
+try { dest = destFromDoc(f2.contentDocument); } catch (e) {}
+if (!dest) await sleep(500);
 }
-} catch (e) {
-destState.error = String(e && e.message || e);
+try { f2.remove(); } catch (e) {}
+if (dest) { o.dest = dest; store.orders[o.id] = o; saveStore(store); }
+render();
 }
-if (switched) {
-var basic = findTab('基本情報');
-if (basic) { basic.click(); await waitFor(isBasicTable, 15000); }
-}
-attachObserver();
+} catch (e) {}
 destState.running = false;
 destState.finished = true;
 render();
@@ -312,71 +204,8 @@ function waitingOrders() {
 return Object.keys(store.orders).map(function (k) { return store.orders[k];})
 .filter(function (o) {
 // この一覧は発送待ちフィルターで開く想定。発送済みは除外する。
-return !o.closed && o.shipping!== '発送済み' && o.status!== '発送済み';
+return o.shipping!== '発送済み' && o.status!== '発送済み';
 });
-}
-
-// ---- 注文からの経過日数と発送期限 ----
-// 注文日を0日目として数える（日付が変わると1日進む）。期限は商品の「発送までの日数」の上限日
-// （初期値3日＝「2〜3日で発送」。パネルで2日・3日・7日に変えられる）。支払い待ちは期限の対象外。
-var DEADLINE_CHOICES = [2, 3, 7];
-function deadlineDays() {
-var d = parseInt(store.deadlineDays, 10);
-return DEADLINE_CHOICES.indexOf(d) >= 0 ? d : 3;
-}
-function orderTime(o) {
-if (o && o.openedAt) return o.openedAt * 1000;
-var m = String((o && o.date) || '').match(/(\d{4})\/(\d{1,2})\/(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?/);
-return m ? new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)).getTime() : Infinity;
-}
-function daysSince(o) {
-var t = orderTime(o);
-if (!isFinite(t)) return null;
-var a = new Date(t); a.setHours(0, 0, 0, 0);
-var b = new Date(); b.setHours(0, 0, 0, 0);
-return Math.max(0, Math.round((b - a) / 86400000));
-}
-// level: 0=余裕 1=期限の前日 2=期限当日 3=期限超過
-function ageInfo(o) {
-var days = daysSince(o);
-if (days == null) return null;
-var dl = deadlineDays();
-var unpaid = /支払い待ち/.test((o && o.status) || '');
-var level = unpaid ? 0 : days > dl ? 3 : days === dl ? 2 : days === dl - 1 ? 1 : 0;
-var mark = unpaid ? '支払い待ち' : level === 3 ? '⛔ 期限超過（' + (days - dl) + '日）' : level === 2 ? '🔴 今日が期限' : level === 1 ? '⚠ 期限まであと1日' : '';
-return { days: days, level: level, mark: mark, unpaid: unpaid };
-}
-var AGE_COLORS = ['#43a047', '#f9a825', '#e53935', '#8e0000'];
-var AGE_TEXT = ['#2e7d32', '#9a5b00', '#c62828', '#8e0000'];
-var AGE_BG = ['#ffffff', '#fff3c4', '#ffe0e0', '#ffcdd2'];
-// 経過の列はグループの色に関係なく白（期限が近いものは薄い黄・赤）にして読みやすくする
-function ageCellBg(info) { return 'background:' + (info && !info.unpaid ? AGE_BG[info.level] : '#ffffff') + ';'; }
-function ageTextColor(info) { return !info ? '#999' : info.unpaid ? '#757575' : AGE_TEXT[info.level]; }
-function ageColor(info) { return !info ? '#999' : info.unpaid ? '#9e9e9e' : AGE_COLORS[info.level]; }
-function ageText(info) { return info ? info.days + '日目' + (info.mark ? ' ' + info.mark : '') : '日付不明'; }
-// 0日目〜7日目を長さで表すバー（8日目以降は満タン）
-function ageBar(info, big) {
-if (!info) return '<span style="color:#999;font-size:12px;">日付不明</span>';
-var pct = Math.min(info.days + 1, 8) / 8 * 100;
-var color = ageColor(info);
-var h = big ? 12 : 10;
-return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:' + (big ? 190 : 150) + 'px;">'
-+ '<div style="flex:1;min-width:70px;background:rgba(0,0,0,.1);border-radius:4px;height:' + h + 'px;"><div style="width:' + pct + '%;background:' + color + ';height:' + h + 'px;border-radius:4px;"></div></div>'
-+ '<span style="white-space:nowrap;font-size:' + (big ? 14 : 12) + 'px;font-weight:bold;color:' + ageTextColor(info) + ';">' + info.days + '日目</span>'
-+ (info.mark ? '<span style="white-space:nowrap;font-size:' + (big ? 13 : 12) + 'px;font-weight:bold;color:' + ageTextColor(info) + ';">' + escapeHtml(info.mark) + '</span>' : '')
-+ '</div>';
-}
-// グループ内でいちばん期限が迫っている注文
-function groupAge(g) {
-var best = null;
-g.items.forEach(function (o) {
-var a = ageInfo(o);
-if (a && (!best || a.level > best.level || (a.level === best.level && a.days > best.days))) best = a;
-});
-return best;
-}
-function ageEdge(info) {
-return info && info.level >= 1 ? 'border-left:6px solid ' + ageColor(info) + ';' : 'border-left:6px solid transparent;';
 }
 
 var GROUP_COLORS = ['#ffccbc', '#90caf9', '#a5d6a7', '#ce93d8', '#fff59d', '#80cbc4', '#ef9a9a', '#9fa8da', '#c5e1a5', '#81d4fa'];
@@ -384,33 +213,18 @@ function groupColor(g, idx) {
 return GROUP_COLORS[(idx || 0) % GROUP_COLORS.length];
 }
 
-function destLabel(g) {
-return g.items.every(function (o) { return o.destHidden; }) ? 'お届け先 非表示（匿名配送・支払い待ちなど）' : 'お届け先 未取得';
-}
-
-// ニックネームの横にお届け先の氏名（例：hiro（三浦 英広））
-function buyerLabel(g) {
-return g.buyer + (g.names && g.names.length ? '（' + g.names.join('・') + '）' : '');
-}
-
 function groupByBuyer(list) {
 var groups = {};
 list.forEach(function (o) {
 var key = (o.buyer || '不明') + '｜' + (o.dest || '');
-if (!groups[key]) groups[key] = { buyer: o.buyer || '不明', dest: o.dest || '', orders: 0, qty: 0, amount: 0, methods: {}, items: [], names: []};
+if (!groups[key]) groups[key] = { buyer: o.buyer || '不明', dest: o.dest || '', orders: 0, qty: 0, amount: 0, methods: {}, items: []};
 var g = groups[key];
 g.orders++; g.qty += o.qty || 1; g.amount += o.amount || 0;
 if (o.method) g.methods[o.method] = true;
 g.items.push(o);
-if (o.name && g.names.indexOf(o.name) < 0) g.names.push(o.name);
 });
-// 注文が早い順：グループ内は古い注文から、グループはいちばん古い注文の順
-return Object.keys(groups).map(function (k) {
-var g = groups[k];
-g.items.sort(function (a, b) { return orderTime(a) - orderTime(b); });
-g.firstTime = g.items.length ? orderTime(g.items[0]) : Infinity;
-return g;
-}).sort(function (a, b) { return (a.firstTime - b.firstTime) || (b.amount - a.amount); });
+return Object.keys(groups).map(function (k) { return groups[k];})
+.sort(function (a, b) { return b.amount - a.amount;});
 }
 
 function summaryText(list) {
@@ -419,9 +233,9 @@ var totalQty = list.reduce(function (s, o) { return s + (o.qty || 1);}, 0);
 var totalAmt = list.reduce(function (s, o) { return s + (o.amount || 0);}, 0);
 var lines = ['' + list.length + '件・' + totalQty + '個・' + yen(totalAmt)];
 groups.forEach(function (g) {
-lines.push('・' + buyerLabel(g) + (g.dest? '（' + g.dest + '）': '') + '：' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '　配送方法：' + Object.keys(g.methods).join('、'));
+lines.push('・' + g.buyer + (g.dest? '（' + g.dest + '）': '') + '：' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '　配送方法：' + Object.keys(g.methods).join('、'));
 g.items.forEach(function (o) {
-lines.push('　　- ［' + ageText(ageInfo(o)) + '］ ' + o.date + ' ' + o.id + ' ' + (o.products? o.products.join(' / '): '商品名未取得') + ' ×' + (o.qty || 1) + ' ' + yen(o.amount) + ' ' + (o.shipping || '') + ' ' + (o.method || ''));
+lines.push('　　- ' + o.date + ' ' + o.id + ' ' + (o.products? o.products.join(' / '): '商品名未取得') + ' ×' + (o.qty || 1) + ' ' + yen(o.amount) + ' ' + (o.shipping || '') + ' ' + (o.method || ''));
 });
 });
 return lines.join('\n');
@@ -431,7 +245,7 @@ return lines.join('\n');
 function render() {
 var old = document.getElementById(PANEL_ID);
 if (old) old.remove();
-var table = ordersTable();
+var table = document.querySelector('table');
 if (!table) return;
 var list = waitingOrders();
 var groups = groupByBuyer(list);
@@ -443,26 +257,14 @@ var panel = document.createElement('div');
 panel.id = PANEL_ID;
 panel.style.cssText = 'border:2px solid #e60012;background:#fff;padding:14px 16px;margin:12px 0;border-radius:8px;font-size:14px;line-height:1.6;color:#222;';
 var html = '<div style="font-size:17px;font-weight:bold;">📦 発送待ちまとめ：' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + ' <span style="font-size:12px;color:#888;font-weight:normal;">v' + SCRIPT_VERSION + '</span></div>';
-html += '<div style="color:#666;font-size:12px;">このページの表から読み取った内容です。支払い待ちは含みません。商品名・お届け先は一覧データから自動で入ります。</div>';
+html += '<div style="color:#666;font-size:12px;">このページの表から読み取った内容です。支払い待ちは含みません。商品名は一覧にないため、必要なときは「商品名を取得」を押してください。</div>';
 var dp = destProgress();
-if (list.length && dp.got < dp.total && destState.running) {
-html += '<div style="margin-top:8px;">お届け先タブを読み込み中…（' + (destState.done || 0) + 'ページ目・取得済み ' + dp.got + '/' + dp.total + '件）'
+if (list.length && dp.got < dp.total) {
+html += '<div style="margin-top:8px;">お届け先を取得中… <b>' + dp.pct + '%</b>（' + dp.got + '/' + dp.total + '件）'
 + '<div style="background:#eee;border-radius:4px;height:10px;margin-top:4px;"><div style="background:#e60012;height:10px;border-radius:4px;width:' + dp.pct + '%;"></div></div></div>';
-} else if (list.length && dp.got < dp.total && destState.finished) {
-html += '<div style="margin-top:8px;color:#b26a00;">お届け先を取得できなかった注文が ' + (dp.total - dp.got) + '件あります（取得済み ' + dp.got + '/' + dp.total + '件）。「お届け先を再取得」で再試行できます。' + (destState.error ? '（' + escapeHtml(destState.error) + '）' : '') + '</div>';
 } else if (list.length && destState.finished) {
-html += '<div style="margin-top:8px;color:#2a7d2a;">お届け先の取得が完了しました（100%）' + (function () { var h = list.filter(function (o) { return !o.dest && o.destHidden; }).length; return h ? '　※' + h + '件はメルカリ側で住所が非表示（らくらくメルカリ便の匿名配送・支払い待ちなど）' : ''; })() + '</div>';
+html += '<div style="margin-top:8px;color:#2a7d2a;">お届け先の取得が完了しました（100%）</div>';
 }
-var lv = [0, 0, 0, 0];
-list.forEach(function (o) { var a = ageInfo(o); if (a) lv[a.level]++; });
-html += '<div style="margin-top:8px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
-+ (lv[3] ? '<span style="background:' + AGE_BG[3] + ';color:' + AGE_TEXT[3] + ';font-weight:bold;padding:2px 8px;border-radius:4px;">⛔ 期限超過 ' + lv[3] + '件</span>' : '')
-+ (lv[2] ? '<span style="background:' + AGE_BG[2] + ';color:' + AGE_TEXT[2] + ';font-weight:bold;padding:2px 8px;border-radius:4px;">🔴 今日が期限 ' + lv[2] + '件</span>' : '')
-+ (lv[1] ? '<span style="background:' + AGE_BG[1] + ';color:' + AGE_TEXT[1] + ';font-weight:bold;padding:2px 8px;border-radius:4px;">⚠ 期限まであと1日 ' + lv[1] + '件</span>' : '')
-+ (!lv[1] && !lv[2] && !lv[3] && list.length ? '<span style="color:#2a7d2a;">期限が迫っている注文はありません</span>' : '')
-+ '<label style="font-size:12px;color:#555;">発送期限：<select data-ms="deadline" style="font-size:12px;">'
-+ [[2, '1〜2日で発送'], [3, '2〜3日で発送'], [7, '4〜7日で発送']].map(function (c) { return '<option value="' + c[0] + '"' + (deadlineDays() === c[0] ? ' selected' : '') + '>' + c[0] + '日目まで（' + c[1] + '）</option>'; }).join('')
-+ '</select></label><span style="font-size:12px;color:#888;">注文日を0日目として数えた目安</span></div>';
 if (inProgress.length) {
 html += '<div style="background:#fff3cd;padding:6px 8px;border-radius:4px;margin-top:8px;">⚠️ 配送手続き中の注文が ' + inProgress.length + '件あります（' + inProgress.map(function (o) { return o.id;}).join('、') + '）。二重発送に注意してください。</div>';
 }
@@ -470,18 +272,15 @@ if (!list.length) {
 html += '<div style="margin-top:8px;">発送待ちの注文が読み取れていません。発送待ちフィルターで一覧を開いてください。</div>';
 } else {
 html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-size:14px;"><thead><tr>'
-+ '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">経過（注文が早い順）</th>'
-+ '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">購入者（氏名）</th>'
++ '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">購入者</th>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">お届け先</th>'
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">件数</th>'
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">個数</th>'
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">金額</th>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">配送方法</th></tr></thead><tbody>';
 groups.forEach(function (g, gi) {
-var ga = groupAge(g);
-html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:4px;border-bottom:1px solid #eee;' + ageEdge(ga) + ageCellBg(ga) + '">' + ageBar(ga) + '</td>'
-+ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(buyerLabel(g)) + '</td>'
-+ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.dest || (destState.running? 'お届け先を取得中…': destLabel(g))) + '</td>'
+html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.buyer) + '</td>'
++ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.dest || (destState.finished? 'お届け先 未取得': 'お届け先を取得中… ' + dp.pct + '%')) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.qty + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + yen(g.amount) + '</td>'
@@ -503,8 +302,6 @@ panel.innerHTML = html;
 table.parentElement.insertBefore(panel, table);
 
 panel.querySelector('[data-ms="fullscreen"]').addEventListener('click', openFullscreen);
-var dlSel = panel.querySelector('[data-ms="deadline"]');
-if (dlSel) dlSel.addEventListener('change', function () { store.deadlineDays = parseInt(dlSel.value, 10); saveStore(store); render(); });
 var destBtn = panel.querySelector('[data-ms="dest"]');
 if (destBtn) destBtn.addEventListener('click', function () { fetchDestinations(true); });
 panel.querySelector('[data-ms="pages"]').addEventListener('click', loadAllPages);
@@ -517,7 +314,7 @@ navigator.clipboard.writeText(t).then(function () { setMsg('コピーしまし�
 });
 panel.querySelector('[data-ms="clear"]').addEventListener('click', function () {
 if (confirm('保存した注文データを消しますか？')) {
-store = { orders: {}, deadlineDays: store.deadlineDays }; saveStore(store); render();
+store = { orders: {}}; saveStore(store); render();
 }
 });
 }
@@ -547,8 +344,7 @@ var html = '<div style="display:flex;justify-content:space-between;align-items:c
 + '<div style="color:#666;">' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + '　' + new Date().toLocaleString('ja-JP') + '時点の読み取り</div></div>'
 + '<button type="button" data-ms="close-full" style="padding:10px 18px;cursor:pointer;font-size:16px;">✕ 閉じる</button></div>';
 html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-size:16px;"><thead><tr>'
-+ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">経過（注文が早い順）</th>'
-+ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">購入者（氏名）</th>'
++ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">購入者</th>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送先</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">件数</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">個数</th>'
@@ -556,18 +352,14 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送方法</th>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">発送手続き</th></tr></thead><tbody>';
 groups.forEach(function (g, gi) {
-var ga = groupAge(g);
-html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;' + ageEdge(ga) + ageCellBg(ga) + '">' + ageBar(ga, true) + '</td>'
-+ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(buyerLabel(g)) + '</td>'
-+ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(g.dest || destLabel(g)) + '</td>'
+html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(g.buyer) + '</td>'
++ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(g.dest || 'お届け先 未取得') + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.qty + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + yen(g.amount) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(Object.keys(g.methods).join('、')) + '</td><td style="border-bottom:1px solid #ddd;"></td></tr>';
 g.items.forEach(function (o) {
-var oa = ageInfo(o);
-html += '<tr style="' + (oa && oa.level >= 1 && !oa.unpaid ? 'background:' + AGE_BG[oa.level] + ';' : '') + '"><td style="padding:6px 8px;border-bottom:1px solid #eee;' + ageEdge(oa) + '">' + ageBar(oa) + '</td>'
-+ '<td style="padding:6px 8px 6px 24px;border-bottom:1px solid #eee;color:#555;font-size:14px;" colspan="2">' + escapeHtml(o.date + '　' + o.id + '　' + (o.products ? o.products.join(' / ') : '')) + '</td>'
+html += '<tr><td style="padding:6px 8px 6px 24px;border-bottom:1px solid #eee;color:#555;font-size:14px;" colspan="2">' + escapeHtml(o.date + '　' + o.id + '　' + (o.products ? o.products.join(' / ') : '')) + '</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">1</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">' + (o.qty || 1) + '</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">' + yen(o.amount) + '</td>'
@@ -609,8 +401,7 @@ return '<button ' + bs + ' data-ship="seven">セブンで発送</button>'
 + '<button ' + bs + ' data-ship="pickup">集荷を依頼</button>';
 }
 
-// ---- A4印刷（インク節約: 塗りつぶしなし・白黒。グループがページをまたぐと名前・住所が次ページの先頭にも繰り返される） ----
-// 文字は小さめ（本文8.5pt）、余白も詰めて1枚に多く収める。列幅は全グループで共通（table-layout:fixed）。
+// ---- A4印刷（インク節約: 白黒のみ。グループがページをまたぐと名前・住所が次ページの先頭にも繰り返される） ----
 function injectPrintStyle() {
 if (document.getElementById('mss-print-style')) return;
 var st = document.createElement('style');
@@ -618,41 +409,21 @@ st.id = 'mss-print-style';
 st.textContent = '#mss-print-root{display:none}'
 + '@media print{'
 + 'body>*:not(#mss-print-root){display:none!important}'
-+ '#mss-print-root{display:block!important;font-family:sans-serif;color:#000;font-size:8.5pt;line-height:1.3}'
-+ '#mss-print-root .head{margin:0 0 3pt;font-size:7.5pt}'
-+ '#mss-print-root .head b{font-size:10.5pt;margin-right:6pt}'
-+ '#mss-print-root .grp{break-inside:avoid;margin-bottom:3pt}'
-+ '#mss-print-root table{border-collapse:collapse;width:100%;table-layout:fixed}'
++ '#mss-print-root{display:block!important;font-family:sans-serif;color:#000;font-size:12pt}'
++ '#mss-print-root h1{font-size:15pt;margin:0 0 4pt}'
++ '#mss-print-root .sub{font-size:10.5pt;margin-bottom:10pt}'
++ '#mss-print-root table{border-collapse:collapse;width:100%;margin-bottom:14pt}'
 + '#mss-print-root thead{display:table-header-group}'
-+ '#mss-print-root tr{break-inside:avoid}'
-+ '#mss-print-root th,#mss-print-root td{border:0.5pt solid #888;padding:1pt 3pt;text-align:left;font-weight:normal;vertical-align:top;overflow-wrap:anywhere}'
-+ '#mss-print-root .colhead th{border:none;border-bottom:0.75pt solid #000;font-size:7.5pt;font-weight:bold;padding:0 3pt 1pt}'
-+ '#mss-print-root .gh th{font-weight:bold;font-size:9pt;padding:1.5pt 3pt;border-bottom:0.75pt solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
-+ '#mss-print-root .gh .lbl{background:#fff;padding:0 4pt;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
-+ '#mss-print-root .ck{text-align:center}'
++ '#mss-print-root tr{page-break-inside:avoid}'
++ '#mss-print-root th,#mss-print-root td{border:1px solid #666;padding:4pt 6pt;text-align:left;font-weight:normal;vertical-align:top}'
++ '#mss-print-root .gh th{font-weight:bold;font-size:12.5pt;border-bottom:2.5px solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
++ '#mss-print-root .ch th{font-weight:bold}'
++ '#mss-print-root .ck{width:22pt;text-align:center}'
 + '#mss-print-root .num{text-align:right;white-space:nowrap}'
-+ '#mss-print-root .due{font-weight:bold}'
-+ '@page{size:A4;margin:8mm}'
++ '@page{size:A4;margin:12mm}'
 + '}';
 document.head.appendChild(st);
 }
-
-// グループ見出しの模様（塗りつぶしの代わり）。薄い灰色の細線で、隣り合う購入者を見分けられるよう順に変える
-var PRINT_HATCHES = [
-'repeating-linear-gradient(45deg,#aaa 0 0.6pt,transparent 0.6pt 4pt)',
-'repeating-linear-gradient(-45deg,#aaa 0 0.6pt,transparent 0.6pt 4pt)',
-'repeating-linear-gradient(0deg,#aaa 0 0.6pt,transparent 0.6pt 3.5pt)',
-'repeating-linear-gradient(90deg,#aaa 0 0.6pt,transparent 0.6pt 3.5pt)',
-'repeating-linear-gradient(45deg,#bbb 0 0.5pt,transparent 0.5pt 5pt),repeating-linear-gradient(-45deg,#bbb 0 0.5pt,transparent 0.5pt 5pt)',
-'radial-gradient(circle,#999 0.7pt,transparent 0.9pt) 0 0/4pt 4pt'
-];
-// 印刷用の短い経過表示（絵文字なし）
-function printAgeText(o) {
-var a = ageInfo(o);
-if (!a) return '';
-return a.days + '日目' + (a.unpaid ? ' 支払待ち' : a.level === 3 ? ' ★超過' + (a.days - deadlineDays()) + '日' : a.level === 2 ? ' ★今日期限' : a.level === 1 ? ' あと1日' : '');
-}
-var PRINT_COLS = '<colgroup><col style="width:12pt"><col style="width:66pt"><col><col style="width:26pt"><col style="width:46pt"><col style="width:90pt"></colgroup>';
 
 function buildPrintHtml(list) {
 var groups = groupByBuyer(list);
@@ -660,18 +431,18 @@ var totalQty = list.reduce(function (s, o) { return s + (o.qty || 1); }, 0);
 var totalAmt = list.reduce(function (s, o) { return s + (o.amount || 0); }, 0);
 var now = new Date();
 var dateStr = now.getFullYear() + '/' + (now.getMonth() + 1) + '/' + now.getDate() + ' ' + ('0' + now.getHours()).slice(-2) + ':' + ('0' + now.getMinutes()).slice(-2);
-var html = '<div class="head"><b>発送待ちリスト</b>' + dateStr + '　' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + '　※1注文=1梱包。封の前に商品名・サイズ・個数を声に出して確認</div>';
-html += '<table class="colhead">' + PRINT_COLS + '<thead><tr><th class="ck">✓</th><th>経過</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr></thead></table>';
+var html = '<h1>発送待ちリスト</h1><div class="sub">' + dateStr + '　' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + '　※1注文=1梱包。封の前に商品名・サイズ・個数を声に出して確認</div>';
+var PRINT_COLORS = ['#fff0e6', '#e3f0fd', '#e6f4e7', '#f5e8f7', '#fffde0', '#e0f2f1', '#fde8e8', '#e8eaf6', '#f1f8e3', '#e1f5fe'];
 groups.forEach(function (g, gi) {
-html += '<div class="grp"><table>' + PRINT_COLS + '<thead>'
-+ '<tr class="gh"><th colspan="6" style="background:' + PRINT_HATCHES[gi % PRINT_HATCHES.length] + ';"><span class="lbl">' + escapeHtml(buyerLabel(g)) + (g.dest ? '　' + escapeHtml(g.dest) : '　（' + escapeHtml(destLabel(g)) + '）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</span></th></tr>'
+html += '<table><thead>'
++ '<tr class="gh"><th colspan="5" style="background-color:' + PRINT_COLORS[gi % PRINT_COLORS.length] + ';">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（お届け先 未取得）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</th></tr>'
++ '<tr class="ch"><th class="ck">✓</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr>'
 + '</thead><tbody>';
 g.items.forEach(function (o) {
 var name = (o.products && o.products.length) ? o.products.join(' / ') : (o.product || '');
-var a = ageInfo(o);
-html += '<tr><td class="ck">□</td><td' + (a && a.level >= 2 ? ' class="due"' : '') + '>' + escapeHtml(printAgeText(o)) + '</td><td>' + escapeHtml(name) + '</td><td class="num">' + (o.qty || 1) + '</td><td class="num">' + yen(o.amount || 0) + '</td><td>' + escapeHtml(o.method || '') + '</td></tr>';
+html += '<tr><td class="ck">□</td><td>' + escapeHtml(name) + '</td><td class="num">' + (o.qty || 1) + '</td><td class="num">' + yen(o.amount || 0) + '</td><td>' + escapeHtml(o.method || '') + '</td></tr>';
 });
-html += '</tbody></table></div>';
+html += '</tbody></table>';
 });
 return html;
 }
@@ -741,15 +512,15 @@ for (var i = 0; i < 10; i++) {
 parseTable();
 var next = document.querySelector('button[aria-label="Next page"]');
 if (!next || next.disabled) break;
-var firstBefore = txt(firstRow());
+var firstBefore = txt(document.querySelector('table tbody tr'));
 next.click();
 // 表が更新されるまで待つ
 for (var w = 0; w < 20; w++) {
 await sleep(300);
-var firstNow = txt(firstRow());
+var firstNow = txt(document.querySelector('table tbody tr'));
 if (firstNow && firstNow!== firstBefore) break;
 }
-var key = txt(firstRow());
+var key = txt(document.querySelector('table tbody tr'));
 if (seen.has(key)) break;
 seen.add(key);
 }
@@ -765,13 +536,46 @@ render();
 setMsg('全ページ読み込みました');
 }
 
-// ---- 商品名: サイトの一覧データから自動で入る。足りないときは全ページを送って読み込ませる ----
+// ---- fetch product names from order detail pages ----
+// 詳細ページを裏で開いて表示済みの画面から商品名を読む（HTMLの生テキストでは取れないため）
+function productsFromDoc(doc) {
+if (!doc || !doc.body) return [];
+var text = doc.body.innerText || '';
+var lines = text.split('\n').map(function (s) { return s.trim(); }).filter(function (s) { return s; });
+var found = [];
+for (var i = 0; i < lines.length; i++) {
+if (/数量\s*[:：]\s*\d+/.test(lines[i])) {
+for (var j = i - 1; j >= Math.max(0, i - 5); j--) {
+var L = lines[j];
+if (/￥[\d,]+/.test(L) || L === '送料込み' || /^数量/.test(L) || L === '取引情報') continue;
+if (L.length >= 4 && found.indexOf(L) < 0) { found.push(L); break; }
+}
+}
+}
+return found;
+}
 async function fetchProductNames() {
-var missing = waitingOrders().filter(function (o) { return !(o.products && o.products.length); }).length;
-if (!missing) { setMsg('商品名はすべて取得済みです'); return; }
-await loadAllPages();
-var still = waitingOrders().filter(function (o) { return !(o.products && o.products.length); }).length;
-setMsg(still ? '商品名を取れなかった注文が ' + still + '件あります（ページを再読み込みすると取れることがあります）' : '商品名をすべて取得しました');
+setMsg('商品名を取得中…');
+var shopId = shopIdFromUrl();
+var list = waitingOrders();
+for (var i = 0; i < list.length; i++) {
+var o = list[i];
+if (!o.products || !o.products.length) {
+try {
+var f = await loadIframe('/seller/shops/' + shopId + '/orders/' + o.id.replace(/^order_/, ''));
+var found = [];
+for (var w = 0; w < 12 && !found.length; w++) {
+try { found = productsFromDoc(f.contentDocument); } catch (e) {}
+if (!found.length) await sleep(500);
+}
+try { f.remove(); } catch (e) {}
+if (found.length) { o.products = found; store.orders[o.id] = o; saveStore(store); }
+} catch (e) {}
+}
+setMsg('商品名を取得中… ' + Math.round((i + 1) / list.length * 100) + '%（' + (i + 1) + '/' + list.length + '）');
+}
+render();
+setMsg('商品名の取得が終わりました（取れなかった注文は一覧のままです）');
 }
 
 // ---- run ----
@@ -781,7 +585,7 @@ if (window.top !== window.self) {
 var tries0 = 0;
 var timer0 = setInterval(function () {
 tries0++;
-if (firstRow()) { clearInterval(timer0); parseTable(); }
+if (document.querySelector('table tbody tr')) { clearInterval(timer0); parseTable(); }
 else if (tries0 > 40) { clearInterval(timer0); }
 }, 500);
 return;
@@ -789,27 +593,22 @@ return;
 try { runShipAutomation(); } catch (e) {}
 initPanel();
 }
-// フィルター切替・ページ送りで表が変わったら再集計する（タブ切替で表が作り直されたら付け直す）
-var tableObserver = null;
-function attachObserver() {
-if (tableObserver) tableObserver.disconnect();
-tableObserver = new MutationObserver(function () {
-parseTable();
-render();
-});
-var table = ordersTable();
-if (table) tableObserver.observe(table, { childList: true, subtree: true});
-}
 function initPanel() {
 var tries = 0;
 var timer = setInterval(function () {
 tries++;
-if (firstRow()) {
+if (document.querySelector('table tbody tr')) {
 clearInterval(timer);
 parseTable();
 render();
 fetchDestinations();
-attachObserver();
+// フィルター切替・ページ送りで表が変わったら再集計する
+var obs = new MutationObserver(function () {
+parseTable();
+render();
+});
+var table = document.querySelector('table');
+if (table) obs.observe(table, { childList: true, subtree: true});
 } else if (tries > 120) {
 clearInterval(timer);
 }
