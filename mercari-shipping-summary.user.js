@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.5.0
+// @version 1.6.0
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。お届け先タブを開かなくても、裏でお届け先タブを読み込んで住所を自動取得します。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.5.0';
+var SCRIPT_VERSION = '1.6.0';
 
 function loadStore() {
 try {
@@ -349,20 +349,22 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">件数</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">個数</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">金額</th>'
-+ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送方法</th></tr></thead><tbody>';
++ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送方法</th>'
++ '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">発送手続き</th></tr></thead><tbody>';
 groups.forEach(function (g, gi) {
 html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(g.buyer) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(g.dest || 'お届け先 未取得') + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.qty + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + yen(g.amount) + '</td>'
-+ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(Object.keys(g.methods).join('、')) + '</td></tr>';
++ '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(Object.keys(g.methods).join('、')) + '</td><td style="border-bottom:1px solid #ddd;"></td></tr>';
 g.items.forEach(function (o) {
 html += '<tr><td style="padding:6px 8px 6px 24px;border-bottom:1px solid #eee;color:#555;font-size:14px;" colspan="2">' + escapeHtml(o.date + '　' + o.id + '　' + (o.products ? o.products.join(' / ') : '')) + '</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">1</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">' + (o.qty || 1) + '</td>'
 + '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;text-align:right;">' + yen(o.amount) + '</td>'
-+ '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;">' + escapeHtml((o.method || '') + ' ' + (o.shipping || '')) + '</td></tr>';
++ '<td style="padding:6px 8px;border-bottom:1px solid #eee;color:#555;font-size:14px;">' + escapeHtml((o.method || '') + ' ' + (o.shipping || '')) + '</td>'
++ '<td style="padding:6px 8px;border-bottom:1px solid #eee;">' + shipButtons(o) + '</td></tr>';
 });
 });
 html += '</tbody></table>';
@@ -382,6 +384,21 @@ var t = summaryText(waitingOrders());
 if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t);
 });
 overlay.querySelector('[data-ms="print-full"]').addEventListener('click', function () { printList(waitingOrders()); });
+overlay.querySelectorAll('[data-ship]').forEach(function (b) {
+b.addEventListener('click', function () {
+try { sessionStorage.setItem(SHIP_KEY, JSON.stringify({ orderId: b.getAttribute('data-order'), method: b.getAttribute('data-ship') })); } catch (e) {}
+location.href = '/seller/shops/' + shopIdFromUrl() + '/orders/' + b.getAttribute('data-order');
+});
+});
+}
+
+function shipButtons(o) {
+if ((o.method || '').indexOf('らくらくメルカリ便') === -1) return '';
+var oid = (o.id || '').replace(/^order_/, '');
+var bs = 'type="button" data-order="' + oid + '" style="padding:4px 8px;cursor:pointer;font-size:13px;margin-right:4px;"';
+return '<button ' + bs + ' data-ship="seven">セブンで発送</button>'
++ '<button ' + bs + ' data-ship="office">ヤマト営業所</button>'
++ '<button ' + bs + ' data-ship="pickup">集荷を依頼</button>';
 }
 
 // ---- A4印刷（インク節約: 白黒のみ。グループがページをまたぐと名前・住所が次ページの先頭にも繰り返される） ----
@@ -439,6 +456,51 @@ document.body.appendChild(root);
 }
 root.innerHTML = buildPrintHtml(list);
 window.print();
+}
+
+// ---- 発送手続きショートカット（らくらくメルカリ便のみ） ----
+// 全画面でボタンを押すと注文詳細へ移動し、「配送手続きをする」→目的の発送方法ボタンを自動で押す。最後の確定は押さない。
+var SHIP_KEY = 'mss-ship-action';
+var SHIP_METHODS = { seven: 'セブン-イレブンで発送', office: 'ヤマトの営業所で発送', pickup: '集荷サービスを依頼する' };
+function findClickableByText(text) {
+var els = document.querySelectorAll('button, a, [role="button"]');
+for (var i = 0; i < els.length; i++) {
+if (txt(els[i]) === text && !els[i].disabled) return els[i];
+}
+return null;
+}
+async function runShipAutomation() {
+if (window.top !== window.self) return false;
+var raw = null;
+try { raw = sessionStorage.getItem(SHIP_KEY); } catch (e) {}
+if (!raw) return false;
+var act = null;
+try { act = JSON.parse(raw); } catch (e) {}
+if (!act || !act.orderId || !SHIP_METHODS[act.method]) { try { sessionStorage.removeItem(SHIP_KEY); } catch (e) {} return false; }
+if (location.pathname.indexOf('/orders/' + act.orderId) === -1) return false;
+var target = SHIP_METHODS[act.method];
+if (location.pathname.indexOf('/shippings/') !== -1) {
+for (var i = 0; i < 40; i++) {
+var btn = findClickableByText(target);
+if (btn) {
+try { sessionStorage.removeItem(SHIP_KEY); } catch (e) {}
+btn.click();
+return true;
+}
+await sleep(500);
+}
+try { sessionStorage.removeItem(SHIP_KEY); } catch (e) {}
+return true;
+}
+for (var j = 0; j < 40; j++) {
+var startBtn = findClickableByText('選択した商品の配送手続きをする');
+if (startBtn) { startBtn.click(); return true; }
+var link = document.querySelector('a[href*="/shippings/"]');
+if (link) { location.href = link.href; return true; }
+await sleep(500);
+}
+try { sessionStorage.removeItem(SHIP_KEY); } catch (e) {}
+return true;
 }
 
 // ---- load all pages (Next page button) ----
@@ -513,7 +575,9 @@ else if (tries0 > 40) { clearInterval(timer0); }
 }, 500);
 return;
 }
-// 既存の別スクリプトのパネルとは別に、表の直前に自分のパネルを出す
+runShipAutomation().then(function (handled) { if (!handled) initPanel(); });
+}
+function initPanel() {
 var tries = 0;
 var timer = setInterval(function () {
 tries++;
