@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.3
+// @version 1.10.4
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.3';
+var SCRIPT_VERSION = '1.10.4';
 
 function loadStore() {
 try {
@@ -967,6 +967,68 @@ return;
 try { runShipAutomation(); } catch (e) {}
 initPanel();
 try { initLabelPrint(); } catch (e) {}
+try { initDestAugment(); } catch (e) {}
+}
+// ---- お届け先タブの氏名の下にニックネーム・数量・購入日時を足す ----
+function fmtDateTime(sec) {
+var d = new Date(sec * 1000);
+var mm = ('0' + d.getMinutes()).slice(-2);
+return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + d.getHours() + ':' + mm;
+}
+function augmentDestTable() {
+var table = ordersTable();
+if (!table) return;
+var rows = table.querySelectorAll('tr');
+if (!rows.length) return;
+var heads = rows[0].querySelectorAll('th,td');
+var nameIdx = -1;
+for (var i = 0; i < heads.length; i++) { if (txt(heads[i]) === '氏名') nameIdx = i; }
+if (nameIdx < 0) return;
+var data = null;
+try { data = reactDataOfTable(table); } catch (e) {}
+var map = {};
+(data || []).forEach(function (row) {
+var node = row && row.order;
+if (!node || !node.id) return;
+var qt = 0;
+(node.orderProducts || []).forEach(function (p) { qt += p.quantity || 0; });
+if (!qt) (node.shippingSegments || []).forEach(function (seg) {
+(seg.orderProducts || []).forEach(function (p) { qt += p.quantity || 0; });
+});
+map['order_' + node.id] = { buyer: node.customerInfo && node.customerInfo.nickname, qty: qt, openedAt: node.openedAt };
+});
+for (var r = 1; r < rows.length; r++) {
+var cells = rows[r].querySelectorAll('td');
+if (cells.length <= nameIdx) continue;
+var link = rows[r].querySelector('a[href*="/orders/"]');
+var m = link && (link.getAttribute('href') || '').match(/\/orders\/(order_[A-Za-z0-9]+)/);
+if (!m) continue;
+var info = map[m[1]];
+if (!info) {
+var o = store.orders[m[1]];
+if (o) info = { buyer: o.buyer, qty: 0, openedAt: o.openedAt };
+}
+if (!info) continue;
+var parts = [];
+if (info.buyer) parts.push(info.buyer);
+if (info.qty) parts.push(info.qty + '個');
+if (info.openedAt) parts.push(fmtDateTime(info.openedAt));
+if (!parts.length) continue;
+var cell = cells[nameIdx];
+var key = m[1] + '|' + parts.join('|');
+var existing = cell.querySelector('.mss-extra');
+if (existing && existing.getAttribute('data-key') === key) continue;
+if (existing) existing.remove();
+var div = document.createElement('div');
+div.className = 'mss-extra';
+div.setAttribute('data-key', key);
+div.style.cssText = 'font-size:12px;color:#555;margin-top:2px;white-space:nowrap;';
+div.textContent = parts.join(' ・ ');
+cell.appendChild(div);
+}
+}
+function initDestAugment() {
+setInterval(function () { try { augmentDestTable(); } catch (e) {} }, 1000);
 }
 // フィルター切替・ページ送りで表が変わったら再集計する（タブ切替で表が作り直されたら付け直す）
 var tableObserver = null;
