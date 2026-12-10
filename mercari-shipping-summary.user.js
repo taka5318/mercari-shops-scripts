@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.7.0
+// @version 1.7.1
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
-// @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。サイトが一覧表示のために受け取るデータから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
+// @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
 // @author Muse
 // @match https://mercari-shops.com/seller/shops/*/orders*
 // @grant none
-// @run-at document-start
+// @run-at document-idle
 // ==/UserScript==
 
 (function () {
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.7.0';
+var SCRIPT_VERSION = '1.7.1';
 
 function loadStore() {
 try {
@@ -30,10 +30,10 @@ try { localStorage.setItem(STORE_KEY, JSON.stringify(s));} catch (e) {}
 }
 var store = loadStore();
 
-// ---- サイト自身の通信（GraphQL）から商品名・数量・お届け先を読む ----
-// 注文一覧の表示用にサイトが受け取るデータに、商品名とお届け先が入っている。
-// サイトは起動時に fetch を保持するため、@run-at document-start でサイトより先に受け口を用意する。
-// 読むだけで、追加の通信や外部送信はしない。
+// ---- 注文一覧の表が持っている注文データから、商品名・数量・お届け先を読む ----
+// 表を描いている画面部品（React）に、サイトが受け取った注文データ（data[i].order）が渡されている。
+// 表示中の画面から読むだけなので、起動の順番に左右されず、追加の通信や外部送信もしない。
+// （注文詳細ページのHTMLには中身が無く、サイトの通信は起動時に保持されるため横から読めない）
 function fmtZip(z) {
 z = String(z || '').replace(/[^\d]/g, '');
 return z.length === 7 ? z.slice(0, 3) + '-' + z.slice(3) : z;
@@ -54,15 +54,15 @@ var k = (p.name || '') + '|' + ((p.variant && p.variant.name) || '');
 qty[k] = (qty[k] || 0) + (p.quantity || 0);
 });
 });
-var names = [];
+var items = [];
 (node.orderProducts || []).forEach(function (p) {
 if (!p || !p.name) return;
 var v = p.variant && p.variant.name ? '（' + p.variant.name + '）' : '';
 var q = p.quantity || qty[p.name + '|' + ((p.variant && p.variant.name) || '')] || 0;
-var label = p.name + v + (q > 1 ? ' ×' + q : '');
-if (names.indexOf(label) < 0) names.push(label);
+if (!items.some(function (it) { return it.label === p.name + v; })) items.push({ label: p.name + v, q: q });
 });
-return names;
+// 注文全体の個数は明細側で「×個数」と出すので、商品が2種類以上のときだけ商品ごとの個数を付ける
+return items.map(function (it) { return it.label + (items.length > 1 && it.q > 1 ? ' ×' + it.q : ''); });
 }
 function ingestOrderNode(node) {
 if (!node || !node.id || !(node.orderProducts || node.primaryShippingAddress)) return false;
@@ -79,40 +79,36 @@ var names = productsFromNode(node);
 if (names.length) o.products = names;
 var dest = addrFromNode(node);
 if (dest) { o.dest = dest; o.destHidden = false; }
+else if (!o.dest && 'primaryShippingAddress' in node) o.destHidden = true; // らくらくメルカリ便（匿名配送）・支払い待ちなど
 if (!o.buyer && node.customerInfo && node.customerInfo.nickname) o.buyer = node.customerInfo.nickname;
 store.orders[orderId] = o;
 return true;
 }
-var renderTimer = null;
-function scheduleRender() {
-if (renderTimer) return;
-renderTimer = setTimeout(function () { renderTimer = null; try { if (ordersTable()) render(); } catch (e) {} }, 300);
+function reactDataOfTable(table) {
+if (!table) return null;
+var keys = Object.keys(table);
+var fk = null;
+for (var i = 0; i < keys.length; i++) { if (keys[i].indexOf('__reactFiber$') === 0) { fk = keys[i]; break; } }
+var f = fk ? table[fk] : null;
+for (var d = 0; f && d < 30; d++, f = f.return) {
+var p = f.memoizedProps;
+if (p && Array.isArray(p.data) && p.data.length && p.data[0] && p.data[0].order && p.data[0].order.id) return p.data;
 }
-function ingestGraphql(json) {
-var d = json && json.data;
-if (!d) return;
-var n = 0;
-if (d.orders && d.orders.edges) d.orders.edges.forEach(function (e) { if (ingestOrderNode(e && e.node)) n++; });
-if (d.order && ingestOrderNode(d.order)) n++;
-if (n) { saveStore(store); scheduleRender(); }
+return null;
 }
-(function hookFetch() {
-if (window.__msShippingSummaryHooked || typeof window.fetch !== 'function') return;
-window.__msShippingSummaryHooked = true;
-var origFetch = window.fetch;
-window.fetch = function (input, init) {
-var p = origFetch.apply(this, arguments);
-try {
-var url = typeof input === 'string' ? input : (input && input.url) || '';
-if (/\/graphql(\?|$)/.test(url)) {
-p.then(function (res) {
-res.clone().json().then(ingestGraphql).catch(function () {});
-}).catch(function () {});
+function ingestFromPage() {
+var data = null;
+try { data = reactDataOfTable(ordersTable()); } catch (e) {}
+if (!data) return 0;
+var n = 0, seen = {};
+data.forEach(function (row) {
+var node = row && row.order;
+if (!node || seen[node.id]) return;
+seen[node.id] = true;
+try { if (ingestOrderNode(node)) n++; } catch (e) {}
+});
+return n;
 }
-} catch (e) {}
-return p;
-};
-})();
 
 function txt(el) { return (el && el.textContent? el.textContent: '').replace(/\s+/g, ' ').trim();}
 function yen(n) { return '￥' + Number(n || 0).toLocaleString('ja-JP');}
@@ -190,12 +186,14 @@ o.method = col.method!== undefined? txt(tds[col.method]): (o.method || '');
 if (col.dest!== undefined) {
 var d = txt(tds[col.dest]);
 if (d && d!== '-') { o.dest = d.replace(/〒\s+/, '〒'); o.destHidden = false; }
-else if (d === '-' && !o.dest) o.destHidden = true; // メルカリ側で住所が「-」（配送手続き中・支払い待ちなど）
+else if (d === '-' && !o.dest) o.destHidden = true; // メルカリ側で住所が「-」（らくらくメルカリ便の匿名配送・支払い待ちなど）
 }
 o.updatedAt = new Date().toISOString().slice(0, 10);
 store.orders[orderId] = o;
 n++;
 });
+// 商品名・数量・お届け先は表の画面部品が持つ注文データから補う
+if (doc === document) ingestFromPage();
 saveStore(store);
 return n;
 }
@@ -305,7 +303,7 @@ return GROUP_COLORS[(idx || 0) % GROUP_COLORS.length];
 }
 
 function destLabel(g) {
-return g.items.every(function (o) { return o.destHidden; }) ? 'お届け先 非表示（メルカリ側で「-」）' : 'お届け先 未取得';
+return g.items.every(function (o) { return o.destHidden; }) ? 'お届け先 非表示（匿名配送・支払い待ちなど）' : 'お届け先 未取得';
 }
 
 function groupByBuyer(list) {
@@ -360,7 +358,7 @@ html += '<div style="margin-top:8px;">お届け先タブを読み込み中…（
 } else if (list.length && dp.got < dp.total && destState.finished) {
 html += '<div style="margin-top:8px;color:#b26a00;">お届け先を取得できなかった注文が ' + (dp.total - dp.got) + '件あります（取得済み ' + dp.got + '/' + dp.total + '件）。「お届け先を再取得」で再試行できます。' + (destState.error ? '（' + escapeHtml(destState.error) + '）' : '') + '</div>';
 } else if (list.length && destState.finished) {
-html += '<div style="margin-top:8px;color:#2a7d2a;">お届け先の取得が完了しました（100%）' + (function () { var h = list.filter(function (o) { return !o.dest && o.destHidden; }).length; return h ? '　※' + h + '件はメルカリ側で住所が「-」（配送手続き中・支払い待ちなど）' : ''; })() + '</div>';
+html += '<div style="margin-top:8px;color:#2a7d2a;">お届け先の取得が完了しました（100%）' + (function () { var h = list.filter(function (o) { return !o.dest && o.destHidden; }).length; return h ? '　※' + h + '件はメルカリ側で住所が非表示（らくらくメルカリ便の匿名配送・支払い待ちなど）' : ''; })() + '</div>';
 }
 if (inProgress.length) {
 html += '<div style="background:#fff3cd;padding:6px 8px;border-radius:4px;margin-top:8px;">⚠️ 配送手続き中の注文が ' + inProgress.length + '件あります（' + inProgress.map(function (o) { return o.id;}).join('、') + '）。二重発送に注意してください。</div>';
@@ -654,8 +652,8 @@ else if (tries0 > 40) { clearInterval(timer0); }
 }, 500);
 return;
 }
-var start = function () { try { runShipAutomation(); } catch (e) {} initPanel(); };
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+try { runShipAutomation(); } catch (e) {}
+initPanel();
 }
 // フィルター切替・ページ送りで表が変わったら再集計する（タブ切替で表が作り直されたら付け直す）
 var tableObserver = null;
