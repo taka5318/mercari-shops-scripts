@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.6.2
+// @version 1.6.3
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。お届け先タブを開かなくても、裏でお届け先タブを読み込んで住所を自動取得します。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.6.2';
+var SCRIPT_VERSION = '1.6.3';
 
 function loadStore() {
 try {
@@ -416,7 +416,7 @@ st.textContent = '#mss-print-root{display:none}'
 + '#mss-print-root thead{display:table-header-group}'
 + '#mss-print-root tr{page-break-inside:avoid}'
 + '#mss-print-root th,#mss-print-root td{border:1px solid #666;padding:4pt 6pt;text-align:left;font-weight:normal;vertical-align:top}'
-+ '#mss-print-root .gh th{font-weight:bold;font-size:12.5pt;border-bottom:2.5px solid #000}'
++ '#mss-print-root .gh th{font-weight:bold;font-size:12.5pt;border-bottom:2.5px solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
 + '#mss-print-root .ch th{font-weight:bold}'
 + '#mss-print-root .ck{width:22pt;text-align:center}'
 + '#mss-print-root .num{text-align:right;white-space:nowrap}'
@@ -432,9 +432,10 @@ var totalAmt = list.reduce(function (s, o) { return s + (o.amount || 0); }, 0);
 var now = new Date();
 var dateStr = now.getFullYear() + '/' + (now.getMonth() + 1) + '/' + now.getDate() + ' ' + ('0' + now.getHours()).slice(-2) + ':' + ('0' + now.getMinutes()).slice(-2);
 var html = '<h1>発送待ちリスト</h1><div class="sub">' + dateStr + '　' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + '　※1注文=1梱包。封の前に商品名・サイズ・個数を声に出して確認</div>';
-groups.forEach(function (g) {
+var PRINT_COLORS = ['#fff0e6', '#e3f0fd', '#e6f4e7', '#f5e8f7', '#fffde0', '#e0f2f1', '#fde8e8', '#e8eaf6', '#f1f8e3', '#e1f5fe'];
+groups.forEach(function (g, gi) {
 html += '<table><thead>'
-+ '<tr class="gh"><th colspan="5">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（お届け先 未取得）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</th></tr>'
++ '<tr class="gh"><th colspan="5" style="background-color:' + PRINT_COLORS[gi % PRINT_COLORS.length] + ';">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（お届け先 未取得）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</th></tr>'
 + '<tr class="ch"><th class="ck">✓</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr>'
 + '</thead><tbody>';
 g.items.forEach(function (o) {
