@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.3.0
+// @version 1.3.1
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。お届け先タブを開かなくても、裏でお届け先タブを読み込んで住所を自動取得します。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.3.0';
+var SCRIPT_VERSION = '1.3.1';
 
 function loadStore() {
 try {
@@ -164,12 +164,9 @@ return o.shipping!== '発送済み' && o.status!== '発送済み';
 });
 }
 
-var GROUP_COLORS = ['#fff3e0', '#e3f2fd', '#e8f5e9', '#fce4ec', '#f3e5f5', '#e0f2f1', '#fff8e1', '#ede7f6', '#e8eaf6', '#f1f8e9', '#ffe8e8', '#e0f7fa'];
-function groupColor(g) {
-var key = (g.buyer || '') + '｜' + (g.dest || '');
-var h = 0;
-for (var i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
-return GROUP_COLORS[h % GROUP_COLORS.length];
+var GROUP_COLORS = ['#ffccbc', '#90caf9', '#a5d6a7', '#ce93d8', '#fff59d', '#80cbc4', '#ef9a9a', '#9fa8da', '#c5e1a5', '#81d4fa'];
+function groupColor(g, idx) {
+return GROUP_COLORS[(idx || 0) % GROUP_COLORS.length];
 }
 
 function groupByBuyer(list) {
@@ -237,8 +234,8 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">個数</th>'
 + '<th style="text-align:right;border-bottom:1px solid #ccc;padding:4px;">金額</th>'
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">配送方法</th></tr></thead><tbody>';
-groups.forEach(function (g) {
-html += '<tr style="background:' + groupColor(g) + ';"><td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.buyer) + '</td>'
+groups.forEach(function (g, gi) {
+html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.buyer) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.dest || (destState.finished? 'お届け先 未取得': 'お届け先を取得中… ' + dp.pct + '%')) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.qty + '</td>'
@@ -309,8 +306,8 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:16px;font-
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">個数</th>'
 + '<th style="text-align:right;border-bottom:2px solid #222;padding:8px;">金額</th>'
 + '<th style="text-align:left;border-bottom:2px solid #222;padding:8px;">配送方法</th></tr></thead><tbody>';
-groups.forEach(function (g) {
-html += '<tr style="background:' + groupColor(g) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(g.buyer) + '</td>'
+groups.forEach(function (g, gi) {
+html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:10px 8px;border-bottom:1px solid #ddd;font-weight:bold;">' + escapeHtml(g.buyer) + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;">' + escapeHtml(g.dest || 'お届け先 未取得') + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:10px 8px;border-bottom:1px solid #ddd;text-align:right;">' + g.qty + '</td>'
