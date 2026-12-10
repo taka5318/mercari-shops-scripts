@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.0
+// @version 1.10.1
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.0';
+var SCRIPT_VERSION = '1.10.1';
 
 function loadStore() {
 try {
@@ -802,7 +802,7 @@ var src = '';
 for (var j = 0; j < media.length; j++) {
 var m = media[j];
 if (!(head.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
-var w = m.naturalWidth || m.width || m.getBoundingClientRect().width;
+var w = m.getBoundingClientRect().width || m.naturalWidth || 0;
 if (w < 80) continue;
 if (m.tagName === 'IMG') src = m.currentSrc || m.src;
 else if (m.tagName === 'CANVAS') { try { src = m.toDataURL('image/png'); } catch (e) {} }
@@ -921,11 +921,8 @@ document.body.appendChild(ov);
 }
 
 function initLabelPrint() {
-if (location.pathname.indexOf('/shippings/') === -1) return;
-var tries = 0;
-var timer = setInterval(function () {
-tries++;
-if (tries > 120) { clearInterval(timer); return; }
+// 画面遷移なしでバーコード画面へ進むことがあるため、URLで判定せず常に見張る
+setInterval(function () {
 if (document.getElementById('mss-label-btn')) return;
 var bc = captureBarcode();
 if (!bc) return;
