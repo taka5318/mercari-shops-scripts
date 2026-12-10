@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.3.1
+// @version 1.4.0
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。お届け先タブを開かなくても、裏でお届け先タブを読み込んで住所を自動取得します。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.3.1';
+var SCRIPT_VERSION = '1.4.0';
 
 function loadStore() {
 try {
@@ -112,21 +112,37 @@ var total = list.length;
 var got = list.filter(function (o) { return !!o.dest;}).length;
 return { got: got, total: total, pct: total? Math.round(got / total * 100): 100 };
 }
-function fetchDestinations(force) {
-if (destState.running) return;
-if (destState.finished && !force) return;
-if (force) destState.finished = false;
-destState.running = true;
-render();
-var params = new URLSearchParams(location.search);
-params.set('displayMode', 'shipping');
-if (!params.get('shopId')) params.set('shopId', shopIdFromUrl());
-var url = location.origin + location.pathname + '?' + params.toString();
-var attempts = 0;
-function tryOnce() {
-attempts++;
-destState.attempts = attempts;
-render();
+function extractAddr(t) {
+if (!t) return '';
+t = String(t).replace(/\s+/g, ' ');
+var m = t.match(/〒\s*(\d{3}-\d{4})\s+(.{4,90})/);
+if (m) {
+var rest = m[2].split(/電話番号|電話/)[0].replace(/\s*\d{10,11}\s*$/, '').trim();
+if (/(都|道|府|県)/.test(rest)) return '〒' + m[1] + ' ' + rest;
+}
+var m2 = t.match(/((?:北海道|東京都|京都府|大阪府|[^\s]{2,3}県)[^\s]{2,50}?(?:市|区|町|村)[^\s]{0,40})/);
+if (m2) return m2[1].trim();
+return '';
+}
+
+function destFromDoc(doc) {
+if (!doc) return '';
+var els = doc.querySelectorAll('div,section,td,dd,dt,li,p,span,h2,h3');
+for (var i = 0; i < els.length; i++) {
+if (els[i].children.length === 0 && txt(els[i]) === '配送先住所') {
+var c = els[i].parentElement;
+for (var up = 0; up < 3 && c; up++) {
+var a = extractAddr(txt(c));
+if (a) return a;
+c = c.parentElement;
+}
+}
+}
+return '';
+}
+
+function loadIframe(url) {
+return new Promise(function (resolve) {
 var iframe = document.createElement('iframe');
 iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
 iframe.src = url;
@@ -134,25 +150,53 @@ document.body.appendChild(iframe);
 var done = false;
 function finish() {
 if (done) return; done = true;
+resolve(iframe);
+}
+iframe.addEventListener('load', function () { setTimeout(finish, 500); });
+setTimeout(finish, 12000);
+});
+}
+
+async function fetchDestinations(force) {
+if (destState.running) return;
+if (destState.finished && !force) return;
+destState.finished = false;
+destState.running = true;
+render();
 try {
-var idoc = iframe.contentDocument;
-if (idoc) parseTable(idoc);
+// 第1段階: お届け先タブの一覧を裏で読んで一括取得
+var params = new URLSearchParams(location.search);
+params.set('displayMode', 'shipping');
+if (!params.get('shopId')) params.set('shopId', shopIdFromUrl());
+var listUrl = location.origin + location.pathname + '?' + params.toString();
+for (var a = 0; a < 2; a++) {
+var p0 = destProgress();
+if (p0.total && p0.got >= p0.total) break;
+var f1 = await loadIframe(listUrl);
+await sleep(2500);
+try { if (f1.contentDocument) parseTable(f1.contentDocument); } catch (e) {}
+try { f1.remove(); } catch (e) {}
+render();
+}
+// 第2段階: 残りは注文詳細ページを1件ずつ開いて「配送先住所」を読む
+var shopId = shopIdFromUrl();
+var targets = waitingOrders().filter(function (o) { return !o.dest; });
+for (var i = 0; i < targets.length; i++) {
+var o = targets[i];
+var f2 = await loadIframe('/seller/shops/' + shopId + '/orders/' + o.id.replace(/^order_/, ''));
+var dest = '';
+for (var w = 0; w < 12 && !dest; w++) {
+try { dest = destFromDoc(f2.contentDocument); } catch (e) {}
+if (!dest) await sleep(500);
+}
+try { f2.remove(); } catch (e) {}
+if (dest) { o.dest = dest; store.orders[o.id] = o; saveStore(store); }
+render();
+}
 } catch (e) {}
-try { iframe.remove(); } catch (e) {}
-var p = destProgress();
-if (p.got >= p.total || attempts >= 3) {
 destState.running = false;
 destState.finished = true;
 render();
-} else {
-render();
-setTimeout(tryOnce, 1500);
-}
-}
-iframe.addEventListener('load', function () { setTimeout(finish, 3000); });
-setTimeout(finish, 10000);
-}
-try { tryOnce(); } catch (e) { destState.running = false; destState.finished = true; }
 }
 
 // ---- summary ----
