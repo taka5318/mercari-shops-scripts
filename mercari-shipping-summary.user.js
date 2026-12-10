@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.4
+// @version 1.10.5
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.4';
+var SCRIPT_VERSION = '1.10.5';
 
 function loadStore() {
 try {
@@ -794,6 +794,60 @@ return s;
 }
 function saveLabelSettings(s) { try { localStorage.setItem(LABEL_KEY, JSON.stringify(s)); } catch (e) {} }
 
+// 商品略号（5文字ローマ字）。正本はリポジトリの product-codes.json（Muse / Claude Code / Codex 共通）。変えたら両方更新。
+var PRODUCT_CODES = [
+{ kw: ['抹茶', 'スフレ'], size: 'M', code: 'MCSLM' },
+{ kw: ['抹茶', 'スフレ'], size: 'L', code: 'MCSLL' },
+{ kw: ['抹茶', 'スフレ'], size: 'S', code: 'MCSLS' },
+{ kw: ['いちご', 'スフレ'], size: 'M', code: 'ICSLM' },
+{ kw: ['いちご', 'スフレ'], size: 'L', code: 'ICSLL' },
+{ kw: ['いちご', 'スフレ'], size: 'S', code: 'ICSLS' },
+{ kw: ['プレーン', 'スフレ'], size: 'L', code: 'PLSLL' },
+{ kw: ['プレーン', 'スフレ'], size: 'M', code: 'PLSLM' },
+{ kw: ['プレーン', 'スフレ'], size: 'S', code: 'PLSLS' },
+{ kw: ['チョコ', 'スフレ'], code: 'CHSLX' },
+{ kw: ['いちごショートケーキ'], code: 'ISCKH' },
+{ kw: ['スイート・ハート'], code: 'CKSHX' },
+{ kw: ['バニラ・スワール'], code: 'CKVSX' },
+{ kw: ['クリーミー・ブロッサム'], code: 'CKCBX' },
+{ kw: ['極み', '鮨'], code: 'KIWSX' },
+{ kw: ['ホットドリアン'], code: 'HTDRX' },
+{ kw: ['ミルクパフ'], code: 'MKPFX' },
+{ kw: ['クリームわん'], code: 'CRMWN' },
+{ kw: ['抹茶アイス'], size: 'S', code: 'PMAIS' },
+{ kw: ['抹茶アイス'], size: 'M', code: 'PMAIM' },
+{ kw: ['抹茶アイス'], size: 'L', code: 'PMAIL' },
+{ kw: ['トーストスティック'], code: 'TSSTX' },
+{ kw: ['もこもこ山'], code: 'MKYMX' },
+{ kw: ['メロイア'], code: 'MRNBX' },
+{ kw: ['追加送料'], code: 'TSORY' },
+{ kw: ['フェイラー'], code: 'FLTBX' }
+];
+function productCodeFor(name) {
+if (!name) return '';
+var sm = name.match(/([SML])\s*サイズ/) || name.match(/サイズ\s*([SML])/);
+var size = sm ? sm[1] : '';
+for (var i = 0; i < PRODUCT_CODES.length; i++) {
+var r = PRODUCT_CODES[i];
+if (r.size && r.size !== size) continue;
+var ok = true;
+for (var j = 0; j < r.kw.length; j++) { if (name.indexOf(r.kw[j]) === -1) { ok = false; break; } }
+if (ok) return r.code;
+}
+return '';
+}
+function orderProductCodes() {
+var m = location.pathname.match(/\/orders\/(order_[A-Za-z0-9]+)/);
+var o = m && store.orders[m[1]];
+if (!o || !o.products) return '';
+var codes = [];
+o.products.forEach(function (p) {
+var c = productCodeFor(p);
+if (c && codes.indexOf(c) === -1) codes.push(c);
+});
+return codes.join(' ');
+}
+
 function captureBarcode() {
 var els = document.querySelectorAll('h1,h2,h3,div,span,p');
 var head = null;
@@ -817,7 +871,7 @@ if (!src) return null;
 var bodyText = document.body ? document.body.innerText : '';
 var numM = bodyText.match(/\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{3}/);
 var ukeM = bodyText.match(/受付番号\s*[:：]\s*(\d+)/);
-return { src: src, number: numM ? numM[0] : '', uketsuke: ukeM ? ukeM[1] : '' };
+return { src: src, number: numM ? numM[0] : '', uketsuke: ukeM ? ukeM[1] : '', code: orderProductCodes() };
 }
 
 function printLabel(barcode, s) {
@@ -830,6 +884,7 @@ setPrintStyle('#mss-label-root{display:none}'
 + '#mss-label-root img{display:block;margin:0 auto}'
 + '#mss-label-root .num{font-family:monospace;font-weight:bold}'
 + '#mss-label-root .uke{font-size:7pt}'
++ '#mss-label-root .code{font-family:monospace;font-weight:bold;font-size:13pt;letter-spacing:1px}'
 + '#mss-label-root .topmark{position:absolute;left:4mm;top:3mm;font-size:9pt}'
 + '@page{size:A4;margin:0}'
 + '}');
@@ -844,14 +899,18 @@ var row = Math.floor(s.pos / s.cols);
 var x = s.left + col * s.w + (s.offX || 0);
 var y = s.top + row * s.h + (s.offY || 0);
 var imgW = s.w - 2.5;
-var imgH = Math.max(8, s.h - 9.5);
+var imgH = Math.max(8, s.h - 11);
 var numPt = s.w >= 44 ? 7 : (s.w >= 38 ? 6 : 5.5);
 var html = '';
 if (s.topMark) html += '<div class="topmark">▲ 上</div>';
 html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;padding-top:1mm;box-sizing:border-box;">'
 + '<img src="' + barcode.src + '" style="width:' + imgW + 'mm;height:' + imgH + 'mm;">'
 + (barcode.number ? '<div class="num" style="font-size:' + numPt + 'pt;white-space:nowrap;line-height:1.25;">' + escapeHtml(barcode.number) + '</div>' : '')
-+ (barcode.uketsuke ? '<div class="uke" style="line-height:1.25;">受付番号 ' + escapeHtml(barcode.uketsuke) + '</div>' : '')
++ '<div style="line-height:1.3;">'
++ (barcode.code ? '<span class="code">' + escapeHtml(barcode.code) + '</span>' : '')
++ (barcode.code && barcode.uketsuke ? '　' : '')
++ (barcode.uketsuke ? '<span class="uke">受付番号 ' + escapeHtml(barcode.uketsuke) + '</span>' : '')
++ '</div>'
 + '</div>';
 root.innerHTML = html;
 var img = root.querySelector('img');
