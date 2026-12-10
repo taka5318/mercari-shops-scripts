@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.8.0
+// @version 1.8.1
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.8.0';
+var SCRIPT_VERSION = '1.8.1';
 
 function loadStore() {
 try {
@@ -585,7 +585,8 @@ return '<button ' + bs + ' data-ship="seven">セブンで発送</button>'
 + '<button ' + bs + ' data-ship="pickup">集荷を依頼</button>';
 }
 
-// ---- A4印刷（インク節約: 白黒のみ。グループがページをまたぐと名前・住所が次ページの先頭にも繰り返される） ----
+// ---- A4印刷（インク節約: 塗りつぶしなし・白黒。グループがページをまたぐと名前・住所が次ページの先頭にも繰り返される） ----
+// 文字は小さめ（本文8.5pt）、余白も詰めて1枚に多く収める。列幅は全グループで共通（table-layout:fixed）。
 function injectPrintStyle() {
 if (document.getElementById('mss-print-style')) return;
 var st = document.createElement('style');
@@ -593,21 +594,41 @@ st.id = 'mss-print-style';
 st.textContent = '#mss-print-root{display:none}'
 + '@media print{'
 + 'body>*:not(#mss-print-root){display:none!important}'
-+ '#mss-print-root{display:block!important;font-family:sans-serif;color:#000;font-size:12pt}'
-+ '#mss-print-root h1{font-size:15pt;margin:0 0 4pt}'
-+ '#mss-print-root .sub{font-size:10.5pt;margin-bottom:10pt}'
-+ '#mss-print-root table{border-collapse:collapse;width:100%;margin-bottom:14pt}'
++ '#mss-print-root{display:block!important;font-family:sans-serif;color:#000;font-size:8.5pt;line-height:1.3}'
++ '#mss-print-root .head{margin:0 0 3pt;font-size:7.5pt}'
++ '#mss-print-root .head b{font-size:10.5pt;margin-right:6pt}'
++ '#mss-print-root .grp{break-inside:avoid;margin-bottom:3pt}'
++ '#mss-print-root table{border-collapse:collapse;width:100%;table-layout:fixed}'
 + '#mss-print-root thead{display:table-header-group}'
-+ '#mss-print-root tr{page-break-inside:avoid}'
-+ '#mss-print-root th,#mss-print-root td{border:1px solid #666;padding:4pt 6pt;text-align:left;font-weight:normal;vertical-align:top}'
-+ '#mss-print-root .gh th{font-weight:bold;font-size:12.5pt;border-bottom:2.5px solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
-+ '#mss-print-root .ch th{font-weight:bold}'
-+ '#mss-print-root .ck{width:22pt;text-align:center}'
++ '#mss-print-root tr{break-inside:avoid}'
++ '#mss-print-root th,#mss-print-root td{border:0.5pt solid #888;padding:1pt 3pt;text-align:left;font-weight:normal;vertical-align:top;overflow-wrap:anywhere}'
++ '#mss-print-root .colhead th{border:none;border-bottom:0.75pt solid #000;font-size:7.5pt;font-weight:bold;padding:0 3pt 1pt}'
++ '#mss-print-root .gh th{font-weight:bold;font-size:9pt;padding:1.5pt 3pt;border-bottom:0.75pt solid #000;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
++ '#mss-print-root .gh .lbl{background:#fff;padding:0 4pt;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
++ '#mss-print-root .ck{text-align:center}'
 + '#mss-print-root .num{text-align:right;white-space:nowrap}'
-+ '@page{size:A4;margin:12mm}'
++ '#mss-print-root .due{font-weight:bold}'
++ '@page{size:A4;margin:8mm}'
 + '}';
 document.head.appendChild(st);
 }
+
+// グループ見出しの模様（塗りつぶしの代わり）。薄い灰色の細線で、隣り合う購入者を見分けられるよう順に変える
+var PRINT_HATCHES = [
+'repeating-linear-gradient(45deg,#aaa 0 0.6pt,transparent 0.6pt 4pt)',
+'repeating-linear-gradient(-45deg,#aaa 0 0.6pt,transparent 0.6pt 4pt)',
+'repeating-linear-gradient(0deg,#aaa 0 0.6pt,transparent 0.6pt 3.5pt)',
+'repeating-linear-gradient(90deg,#aaa 0 0.6pt,transparent 0.6pt 3.5pt)',
+'repeating-linear-gradient(45deg,#bbb 0 0.5pt,transparent 0.5pt 5pt),repeating-linear-gradient(-45deg,#bbb 0 0.5pt,transparent 0.5pt 5pt)',
+'radial-gradient(circle,#999 0.7pt,transparent 0.9pt) 0 0/4pt 4pt'
+];
+// 印刷用の短い経過表示（絵文字なし）
+function printAgeText(o) {
+var a = ageInfo(o);
+if (!a) return '';
+return a.days + '日目' + (a.unpaid ? ' 支払待ち' : a.level === 3 ? ' ★超過' + (a.days - deadlineDays()) + '日' : a.level === 2 ? ' ★今日期限' : a.level === 1 ? ' あと1日' : '');
+}
+var PRINT_COLS = '<colgroup><col style="width:12pt"><col style="width:66pt"><col><col style="width:26pt"><col style="width:46pt"><col style="width:90pt"></colgroup>';
 
 function buildPrintHtml(list) {
 var groups = groupByBuyer(list);
@@ -615,18 +636,18 @@ var totalQty = list.reduce(function (s, o) { return s + (o.qty || 1); }, 0);
 var totalAmt = list.reduce(function (s, o) { return s + (o.amount || 0); }, 0);
 var now = new Date();
 var dateStr = now.getFullYear() + '/' + (now.getMonth() + 1) + '/' + now.getDate() + ' ' + ('0' + now.getHours()).slice(-2) + ':' + ('0' + now.getMinutes()).slice(-2);
-var html = '<h1>発送待ちリスト</h1><div class="sub">' + dateStr + '　' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + '　※1注文=1梱包。封の前に商品名・サイズ・個数を声に出して確認</div>';
-var PRINT_COLORS = ['#fff0e6', '#e3f0fd', '#e6f4e7', '#f5e8f7', '#fffde0', '#e0f2f1', '#fde8e8', '#e8eaf6', '#f1f8e3', '#e1f5fe'];
+var html = '<div class="head"><b>発送待ちリスト</b>' + dateStr + '　' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + '　※1注文=1梱包。封の前に商品名・サイズ・個数を声に出して確認</div>';
+html += '<table class="colhead">' + PRINT_COLS + '<thead><tr><th class="ck">✓</th><th>経過</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr></thead></table>';
 groups.forEach(function (g, gi) {
-html += '<table><thead>'
-+ '<tr class="gh"><th colspan="6" style="background-color:' + PRINT_COLORS[gi % PRINT_COLORS.length] + ';">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（' + destLabel(g) + '）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</th></tr>'
-+ '<tr class="ch"><th class="ck">✓</th><th>経過</th><th>商品</th><th class="num">数量</th><th class="num">金額</th><th>配送方法</th></tr>'
+html += '<div class="grp"><table>' + PRINT_COLS + '<thead>'
++ '<tr class="gh"><th colspan="6" style="background:' + PRINT_HATCHES[gi % PRINT_HATCHES.length] + ';"><span class="lbl">' + escapeHtml(g.buyer) + (g.dest ? '　' + escapeHtml(g.dest) : '　（' + escapeHtml(destLabel(g)) + '）') + '　／　' + g.orders + '件・' + g.qty + '個・' + yen(g.amount) + '</span></th></tr>'
 + '</thead><tbody>';
 g.items.forEach(function (o) {
 var name = (o.products && o.products.length) ? o.products.join(' / ') : (o.product || '');
-html += '<tr><td class="ck">□</td><td style="white-space:nowrap;' + (function () { var a = ageInfo(o); return a && a.level >= 2 ? 'font-weight:bold;' : ''; })() + '">' + escapeHtml(ageText(ageInfo(o))) + '</td><td>' + escapeHtml(name) + '</td><td class="num">' + (o.qty || 1) + '</td><td class="num">' + yen(o.amount || 0) + '</td><td>' + escapeHtml(o.method || '') + '</td></tr>';
+var a = ageInfo(o);
+html += '<tr><td class="ck">□</td><td' + (a && a.level >= 2 ? ' class="due"' : '') + '>' + escapeHtml(printAgeText(o)) + '</td><td>' + escapeHtml(name) + '</td><td class="num">' + (o.qty || 1) + '</td><td class="num">' + yen(o.amount || 0) + '</td><td>' + escapeHtml(o.method || '') + '</td></tr>';
 });
-html += '</tbody></table>';
+html += '</tbody></table></div>';
 });
 return html;
 }
