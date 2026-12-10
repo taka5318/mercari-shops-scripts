@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.2
+// @version 1.10.3
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.2';
+var SCRIPT_VERSION = '1.10.3';
 
 function loadStore() {
 try {
@@ -780,12 +780,16 @@ setMsg(still ? '商品名を取れなかった注文が ' + still + '件あり�
 }
 
 // ---- 配送用バーコードを40面ラベルの指定位置に印刷 ----
-// 既定はA4 40面（4列×10段、48.3×25.4mm）。シートが違う場合は位置選択画面で列・段・寸法・余白を変更できる。
+// 既定はA4全面を横4×縦10に割った40面（1マス52.5×29.7mm）。シートが違う場合は位置選択画面で列・段・寸法・余白を変更できる。
 var LABEL_KEY = 'mss-label-settings';
 function labelSettings() {
 var s = {};
 try { s = JSON.parse(localStorage.getItem(LABEL_KEY)) || {}; } catch (e) {}
-if (!s.cols) s = { cols: 4, rows: 10, w: 48.3, h: 25.4, left: 8.4, top: 21.5, offX: 0, offY: 0, pos: 0, topMark: true };
+// A4全面を横4×縦10に割ったシート（1マス52.5×29.7mm、余白なし）が既定
+if (s.v !== 2) {
+s = { v: 2, cols: 4, rows: 10, w: 52.5, h: 29.7, left: 0, top: 0, offX: 0, offY: 0, pos: s.pos || 0, topMark: s.topMark !== false };
+saveLabelSettings(s);
+}
 return s;
 }
 function saveLabelSettings(s) { try { localStorage.setItem(LABEL_KEY, JSON.stringify(s)); } catch (e) {} }
@@ -820,7 +824,8 @@ function printLabel(barcode, s) {
 setPrintStyle('#mss-label-root{display:none}'
 + '@media print{'
 + 'body>*:not(#mss-label-root){display:none!important}'
-+ '#mss-label-root{display:block!important;position:relative;width:210mm;height:297mm;color:#000;font-family:sans-serif}'
++ 'html,body{margin:0!important;padding:0!important}'
++ '#mss-label-root{display:block!important;position:relative;width:209mm;height:296mm;overflow:hidden;color:#000;font-family:sans-serif}'
 + '#mss-label-root .cell{position:absolute;text-align:center;overflow:hidden}'
 + '#mss-label-root img{display:block;margin:0 auto}'
 + '#mss-label-root .num{font-family:monospace;font-weight:bold}'
