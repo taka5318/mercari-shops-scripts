@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.6.4
+// @version 1.7.0
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。お届け先タブを開かなくても、裏でお届け先タブを読み込んで住所を自動取得します。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.6.4';
+var SCRIPT_VERSION = '1.7.0';
 
 function loadStore() {
 try {
@@ -402,11 +402,17 @@ return '<button ' + bs + ' data-ship="seven">セブンで発送</button>'
 }
 
 // ---- A4印刷（インク節約: 白黒のみ。グループがページをまたぐと名前・住所が次ページの先頭にも繰り返される） ----
-function injectPrintStyle() {
-if (document.getElementById('mss-print-style')) return;
-var st = document.createElement('style');
+function setPrintStyle(css) {
+var st = document.getElementById('mss-print-style');
+if (!st) {
+st = document.createElement('style');
 st.id = 'mss-print-style';
-st.textContent = '#mss-print-root{display:none}'
+document.head.appendChild(st);
+}
+st.textContent = css;
+}
+function injectPrintStyle() {
+setPrintStyle('#mss-print-root{display:none}'
 + '@media print{'
 + 'body>*:not(#mss-print-root){display:none!important}'
 + '#mss-print-root{display:block!important;font-family:sans-serif;color:#000;font-size:12pt}'
@@ -421,8 +427,7 @@ st.textContent = '#mss-print-root{display:none}'
 + '#mss-print-root .ck{width:22pt;text-align:center}'
 + '#mss-print-root .num{text-align:right;white-space:nowrap}'
 + '@page{size:A4;margin:12mm}'
-+ '}';
-document.head.appendChild(st);
++ '}');
 }
 
 function buildPrintHtml(list) {
@@ -578,6 +583,175 @@ render();
 setMsg('商品名の取得が終わりました（取れなかった注文は一覧のままです）');
 }
 
+// ---- 配送用バーコードを40面ラベルの指定位置に印刷 ----
+// 既定はA4 40面（4列×10段、48.3×25.4mm）。シートが違う場合は位置選択画面で列・段・寸法・余白を変更できる。
+var LABEL_KEY = 'mss-label-settings';
+function labelSettings() {
+var s = {};
+try { s = JSON.parse(localStorage.getItem(LABEL_KEY)) || {}; } catch (e) {}
+if (!s.cols) s = { cols: 4, rows: 10, w: 48.3, h: 25.4, left: 8.4, top: 21.5, offX: 0, offY: 0, pos: 0, topMark: true };
+return s;
+}
+function saveLabelSettings(s) { try { localStorage.setItem(LABEL_KEY, JSON.stringify(s)); } catch (e) {} }
+
+function captureBarcode() {
+var els = document.querySelectorAll('h1,h2,h3,div,span,p');
+var head = null;
+for (var i = 0; i < els.length; i++) {
+if (els[i].children.length === 0 && txt(els[i]) === '配送用バーコード') { head = els[i]; break; }
+}
+if (!head) return null;
+var media = document.querySelectorAll('img, canvas, svg');
+var src = '';
+for (var j = 0; j < media.length; j++) {
+var m = media[j];
+if (!(head.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+var w = m.naturalWidth || m.width || m.getBoundingClientRect().width;
+if (w < 80) continue;
+if (m.tagName === 'IMG') src = m.currentSrc || m.src;
+else if (m.tagName === 'CANVAS') { try { src = m.toDataURL('image/png'); } catch (e) {} }
+else if (m.tagName === 'SVG') src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(m));
+if (src) break;
+}
+if (!src) return null;
+var bodyText = document.body ? document.body.innerText : '';
+var numM = bodyText.match(/\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{3}/);
+var ukeM = bodyText.match(/受付番号\s*[:：]\s*(\d+)/);
+return { src: src, number: numM ? numM[0] : '', uketsuke: ukeM ? ukeM[1] : '' };
+}
+
+function printLabel(barcode, s) {
+setPrintStyle('#mss-label-root{display:none}'
++ '@media print{'
++ 'body>*:not(#mss-label-root){display:none!important}'
++ '#mss-label-root{display:block!important;position:relative;width:210mm;height:297mm;color:#000;font-family:sans-serif}'
++ '#mss-label-root .cell{position:absolute;text-align:center;overflow:hidden}'
++ '#mss-label-root img{display:block;margin:0 auto}'
++ '#mss-label-root .num{font-family:monospace;font-weight:bold}'
++ '#mss-label-root .uke{font-size:7pt}'
++ '#mss-label-root .topmark{position:absolute;left:4mm;top:3mm;font-size:9pt}'
++ '@page{size:A4;margin:0}'
++ '}');
+var root = document.getElementById('mss-label-root');
+if (!root) {
+root = document.createElement('div');
+root.id = 'mss-label-root';
+document.body.appendChild(root);
+}
+var col = s.pos % s.cols;
+var row = Math.floor(s.pos / s.cols);
+var x = s.left + col * s.w + (s.offX || 0);
+var y = s.top + row * s.h + (s.offY || 0);
+var imgW = Math.min(44, s.w - 3);
+var html = '';
+if (s.topMark) html += '<div class="topmark">▲ 上</div>';
+html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;padding-top:1.5mm;box-sizing:border-box;">'
++ '<img src="' + barcode.src + '" style="width:' + imgW + 'mm;">'
++ (barcode.number ? '<div class="num" style="font-size:' + (s.w >= 44 ? 8 : 6.5) + 'pt;">' + escapeHtml(barcode.number) + '</div>' : '')
++ (barcode.uketsuke ? '<div class="uke">受付番号 ' + escapeHtml(barcode.uketsuke) + '</div>' : '')
++ '</div>';
+root.innerHTML = html;
+var img = root.querySelector('img');
+function go() { window.print(); }
+if (img && !img.complete) { img.onload = go; img.onerror = go; setTimeout(go, 1500); }
+else go();
+}
+
+function openLabelPicker(barcode) {
+var old = document.getElementById('mss-label-picker');
+if (old) old.remove();
+var s = labelSettings();
+var ov = document.createElement('div');
+ov.id = 'mss-label-picker';
+ov.style.cssText = 'position:fixed;inset:0;z-index:1000000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;';
+function numField(label, key, step) {
+return '<label style="font-size:12px;">' + label + ' <input type="number" step="' + step + '" data-k="' + key + '" value="' + s[key] + '" style="width:56px;padding:2px;"></label>';
+}
+function render() {
+var grid = '';
+for (var r = 0; r < s.rows; r++) {
+grid += '<div style="display:flex;gap:3px;margin-bottom:3px;">';
+for (var c = 0; c < s.cols; c++) {
+var idx = r * s.cols + c;
+var sel = idx === s.pos;
+grid += '<button type="button" data-pos="' + idx + '" style="flex:1;height:26px;cursor:pointer;border:1px solid #999;border-radius:3px;font-size:11px;background:' + (sel ? '#e53935' : '#fff') + ';color:' + (sel ? '#fff' : '#333') + ';">' + (idx + 1) + '</button>';
+}
+grid += '</div>';
+}
+ov.innerHTML = '<div style="background:#fff;border-radius:10px;padding:18px;width:min(480px,94vw);max-height:94vh;overflow:auto;color:#222;font-family:sans-serif;">'
++ '<div style="font-size:17px;font-weight:bold;margin-bottom:6px;">🏷 40面ラベルに印刷</div>'
++ '<div style="font-size:13px;color:#555;margin-bottom:10px;">印刷するマスを選んでください。次回は次のマスが最初から選ばれます。</div>'
++ '<div style="border:2px solid #333;border-radius:4px;padding:8px 8px 4px;margin-bottom:10px;">'
++ '<div style="text-align:center;font-weight:bold;margin-bottom:6px;">▲ シートの上辺（この向きで給紙）</div>'
++ grid
++ '</div>'
++ '<div style="font-size:12.5px;background:#fff8e1;border:1px solid #ffe082;border-radius:6px;padding:8px 10px;margin-bottom:10px;line-height:1.6;">'
++ '用紙の入れ方: シートの上辺（▲側）を先に給紙してください。印刷面が上か下かはプリンターで逆になります。最初は普通紙で試し刷りし、位置と裏表を確認してからラベルシートを入れてください。印刷は「実際のサイズ（100%）」で、余白なし設定にしてください。</div>'
++ '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;">'
++ numField('列', 'cols', '1') + numField('段', 'rows', '1')
++ numField('ラベル幅mm', 'w', '0.1') + numField('高さmm', 'h', '0.1')
++ numField('左余白mm', 'left', '0.1') + numField('上余白mm', 'top', '0.1')
++ numField('微調整Xmm', 'offX', '0.5') + numField('微調整Ymm', 'offY', '0.5')
++ '<label style="font-size:12px;"><input type="checkbox" data-k="topMark"' + (s.topMark ? ' checked' : '') + '> 上辺マークを印刷</label>'
++ '</div>'
++ '<div style="display:flex;gap:8px;justify-content:flex-end;">'
++ '<button type="button" data-act="close" style="padding:9px 16px;cursor:pointer;">閉じる</button>'
++ '<button type="button" data-act="print" style="padding:9px 20px;cursor:pointer;background:#e53935;color:#fff;border:none;border-radius:6px;font-weight:bold;">この位置に印刷</button>'
++ '</div></div>';
+ov.querySelectorAll('[data-pos]').forEach(function (b) {
+b.addEventListener('click', function () { s.pos = parseInt(b.getAttribute('data-pos'), 10); saveLabelSettings(s); render(); });
+});
+ov.querySelectorAll('input[data-k]').forEach(function (inp) {
+inp.addEventListener('change', function () {
+var k = inp.getAttribute('data-k');
+if (inp.type === 'checkbox') s[k] = inp.checked;
+else s[k] = parseFloat(inp.value) || 0;
+if (k === 'cols' || k === 'rows') { s.cols = Math.max(1, Math.round(s.cols)); s.rows = Math.max(1, Math.round(s.rows)); if (s.pos >= s.cols * s.rows) s.pos = 0; }
+saveLabelSettings(s);
+render();
+});
+});
+ov.querySelector('[data-act="close"]').addEventListener('click', function () { ov.remove(); });
+ov.querySelector('[data-act="print"]').addEventListener('click', function () {
+saveLabelSettings(s);
+ov.remove();
+printLabel(barcode, s);
+s.pos = (s.pos + 1) % (s.cols * s.rows);
+saveLabelSettings(s);
+});
+}
+render();
+document.body.appendChild(ov);
+}
+
+function initLabelPrint() {
+if (location.pathname.indexOf('/shippings/') === -1) return;
+var tries = 0;
+var timer = setInterval(function () {
+tries++;
+if (tries > 120) { clearInterval(timer); return; }
+if (document.getElementById('mss-label-btn')) return;
+var bc = captureBarcode();
+if (!bc) return;
+var btn = document.createElement('button');
+btn.id = 'mss-label-btn';
+btn.type = 'button';
+btn.textContent = '🏷 40面ラベルに印刷';
+btn.style.cssText = 'display:block;margin:14px auto;padding:12px 22px;font-size:16px;font-weight:bold;background:#222;color:#fff;border:none;border-radius:8px;cursor:pointer;';
+btn.addEventListener('click', function () {
+var b2 = captureBarcode();
+if (b2) openLabelPicker(b2);
+});
+var els = document.querySelectorAll('h1,h2,h3,div,span,p');
+for (var i = 0; i < els.length; i++) {
+if (els[i].children.length === 0 && txt(els[i]) === '配送用バーコード') {
+els[i].parentNode.insertBefore(btn, els[i].nextSibling);
+break;
+}
+}
+}, 1000);
+}
+
 // ---- run ----
 function init() {
 // 隠れたiframeの中で動いたときは、表を読むだけでパネルは出さない（入れ子防止）
@@ -592,6 +766,7 @@ return;
 }
 try { runShipAutomation(); } catch (e) {}
 initPanel();
+try { initLabelPrint(); } catch (e) {}
 }
 function initPanel() {
 var tries = 0;
