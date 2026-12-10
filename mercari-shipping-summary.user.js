@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.6.3
+// @version 1.6.4
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。お届け先タブを開かなくても、裏でお届け先タブを読み込んで住所を自動取得します。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.6.3';
+var SCRIPT_VERSION = '1.6.4';
 
 function loadStore() {
 try {
@@ -105,7 +105,7 @@ return n;
 // ---- fetch destinations without opening the shipping tab ----
 // お届け先タブのページを隠れたiframeで裏読みし、注文番号で照合して住所を入れる。
 // iframeの中でもこのスクリプトが動くので、入れ子にならないよう init() 側で止める。
-var destState = { running: false, finished: false, attempts: 0 };
+var destState = { running: false, finished: false, done: 0, todo: 0, failed: 0 };
 function destProgress() {
 var list = waitingOrders();
 var total = list.length;
@@ -141,20 +141,40 @@ c = c.parentElement;
 return '';
 }
 
-function loadIframe(url) {
-return new Promise(function (resolve) {
-var iframe = document.createElement('iframe');
-iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
-iframe.src = url;
-document.body.appendChild(iframe);
-var done = false;
-function finish() {
-if (done) return; done = true;
-resolve(iframe);
+// メルカリShopsは X-Frame-Options: DENY を返すため、iframeでは読み込めない（以前の0%のまま止まる原因）。
+// fetchでHTMLを取り、DOMとして読む＋埋め込みデータの文字列から「配送先住所」の後ろを読む。
+async function fetchPage(url) {
+var res = await fetch(url, { credentials: 'same-origin' });
+if (!res.ok) throw new Error('HTTP ' + res.status);
+var html = await res.text();
+var doc = null;
+try { doc = new DOMParser().parseFromString(html, 'text/html'); } catch (e) {}
+return { html: html, doc: doc };
 }
-iframe.addEventListener('load', function () { setTimeout(finish, 500); });
-setTimeout(finish, 12000);
-});
+
+// 埋め込みデータ（エスケープ文字・タグ・JSON記号）をふつうの文字列に近づける
+function plainText(html) {
+return String(html || '')
+.replace(/\\u([0-9a-fA-F]{4})/g, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+.replace(/\\"/g, '"')
+.replace(/<[^>]*>/g, ' ')
+.replace(/"[A-Za-z_$][\w$]*"\s*:/g, ' ')
+.replace(/"\$[^"]*"\s*,\s*"[^"]*"\s*,\s*(?:null|"[^"]*")\s*,/g, ' ')
+.replace(/[{}\[\]",]/g, ' ')
+.replace(/\bnull\b/g, ' ')
+.replace(/\$L?\w*/g, ' ')
+.replace(/\s+/g, ' ');
+}
+
+function destFromHtml(html) {
+var t = plainText(html);
+var idx = t.indexOf('配送先住所');
+while (idx >= 0) {
+var a = extractAddr(t.slice(idx + 5, idx + 400));
+if (a) return a;
+idx = t.indexOf('配送先住所', idx + 5);
+}
+return '';
 }
 
 async function fetchDestinations(force) {
@@ -162,36 +182,35 @@ if (destState.running) return;
 if (destState.finished && !force) return;
 destState.finished = false;
 destState.running = true;
+destState.failed = 0;
 render();
 try {
-// 第1段階: お届け先タブの一覧を裏で読んで一括取得
+// 第1段階: お届け先タブの一覧を裏で読んで一括取得（サーバーが表を返す場合だけ効く）
 var params = new URLSearchParams(location.search);
 params.set('displayMode', 'shipping');
 if (!params.get('shopId')) params.set('shopId', shopIdFromUrl());
 var listUrl = location.origin + location.pathname + '?' + params.toString();
-for (var a = 0; a < 2; a++) {
-var p0 = destProgress();
-if (p0.total && p0.got >= p0.total) break;
-var f1 = await loadIframe(listUrl);
-await sleep(2500);
-try { if (f1.contentDocument) parseTable(f1.contentDocument); } catch (e) {}
-try { f1.remove(); } catch (e) {}
+try {
+var p1 = await fetchPage(listUrl);
+if (p1.doc) parseTable(p1.doc);
+} catch (e) {}
 render();
-}
-// 第2段階: 残りは注文詳細ページを1件ずつ開いて「配送先住所」を読む
+// 第2段階: 残りは注文詳細ページを1件ずつ読んで「配送先住所」を読む
 var shopId = shopIdFromUrl();
 var targets = waitingOrders().filter(function (o) { return !o.dest; });
 for (var i = 0; i < targets.length; i++) {
 var o = targets[i];
-var f2 = await loadIframe('/seller/shops/' + shopId + '/orders/' + o.id.replace(/^order_/, ''));
 var dest = '';
-for (var w = 0; w < 12 && !dest; w++) {
-try { dest = destFromDoc(f2.contentDocument); } catch (e) {}
-if (!dest) await sleep(500);
-}
-try { f2.remove(); } catch (e) {}
+try {
+var p2 = await fetchPage('/seller/shops/' + shopId + '/orders/' + o.id.replace(/^order_/, ''));
+dest = (p2.doc && destFromDoc(p2.doc)) || destFromHtml(p2.html);
+} catch (e) {}
 if (dest) { o.dest = dest; store.orders[o.id] = o; saveStore(store); }
+else destState.failed++;
+destState.done = i + 1;
+destState.todo = targets.length;
 render();
+await sleep(200);
 }
 } catch (e) {}
 destState.running = false;
@@ -259,9 +278,12 @@ panel.style.cssText = 'border:2px solid #e60012;background:#fff;padding:14px 16p
 var html = '<div style="font-size:17px;font-weight:bold;">📦 発送待ちまとめ：' + list.length + '件・' + totalQty + '個・' + yen(totalAmt) + ' <span style="font-size:12px;color:#888;font-weight:normal;">v' + SCRIPT_VERSION + '</span></div>';
 html += '<div style="color:#666;font-size:12px;">このページの表から読み取った内容です。支払い待ちは含みません。商品名は一覧にないため、必要なときは「商品名を取得」を押してください。</div>';
 var dp = destProgress();
-if (list.length && dp.got < dp.total) {
-html += '<div style="margin-top:8px;">お届け先を取得中… <b>' + dp.pct + '%</b>（' + dp.got + '/' + dp.total + '件）'
-+ '<div style="background:#eee;border-radius:4px;height:10px;margin-top:4px;"><div style="background:#e60012;height:10px;border-radius:4px;width:' + dp.pct + '%;"></div></div></div>';
+if (list.length && dp.got < dp.total && destState.running) {
+var stepPct = destState.todo ? Math.round(destState.done / destState.todo * 100) : 0;
+html += '<div style="margin-top:8px;">お届け先を取得中… <b>' + stepPct + '%</b>（確認 ' + (destState.done || 0) + '/' + (destState.todo || '?') + '件・取得済み ' + dp.got + '/' + dp.total + '件）'
++ '<div style="background:#eee;border-radius:4px;height:10px;margin-top:4px;"><div style="background:#e60012;height:10px;border-radius:4px;width:' + stepPct + '%;"></div></div></div>';
+} else if (list.length && dp.got < dp.total && destState.finished) {
+html += '<div style="margin-top:8px;color:#b26a00;">お届け先を取得できなかった注文が ' + (dp.total - dp.got) + '件あります（取得済み ' + dp.got + '/' + dp.total + '件）。「お届け先を再取得」で再試行できます。</div>';
 } else if (list.length && destState.finished) {
 html += '<div style="margin-top:8px;color:#2a7d2a;">お届け先の取得が完了しました（100%）</div>';
 }
@@ -280,7 +302,7 @@ html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-
 + '<th style="text-align:left;border-bottom:1px solid #ccc;padding:4px;">配送方法</th></tr></thead><tbody>';
 groups.forEach(function (g, gi) {
 html += '<tr style="background:' + groupColor(g, gi) + ';"><td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.buyer) + '</td>'
-+ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.dest || (destState.finished? 'お届け先 未取得': 'お届け先を取得中… ' + dp.pct + '%')) + '</td>'
++ '<td style="padding:4px;border-bottom:1px solid #eee;">' + escapeHtml(g.dest || (destState.running? 'お届け先を取得中…': 'お届け先 未取得')) + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.orders + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + g.qty + '</td>'
 + '<td style="padding:4px;border-bottom:1px solid #eee;text-align:right;">' + yen(g.amount) + '</td>'
