@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.6
+// @version 1.10.7
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.6';
+var SCRIPT_VERSION = '1.10.7';
 
 function loadStore() {
 try {
@@ -95,6 +95,12 @@ if (!o.buyer && node.customerInfo && node.customerInfo.nickname) o.buyer = node.
 var nm = nameFromNode(node);
 if (nm) o.name = nm;
 if (node.openedAt) o.openedAt = node.openedAt;
+var qt = 0;
+(node.orderProducts || []).forEach(function (p) { qt += p.quantity || 0; });
+if (!qt) (node.shippingSegments || []).forEach(function (seg) {
+(seg.orderProducts || []).forEach(function (p) { qt += p.quantity || 0; });
+});
+if (qt) o.qty = qt;
 store.orders[orderId] = o;
 return true;
 }
@@ -850,7 +856,7 @@ if (!codes.length && document.body) {
 var c2 = productCodeFor(document.body.innerText || '');
 if (c2) codes.push(c2);
 }
-return { code: codes.join(' '), qty: (o && o.qty) || 0 };
+return { code: codes.join(' '), qty: (o && o.qty) || 1 };
 }
 
 function captureBarcode() {
