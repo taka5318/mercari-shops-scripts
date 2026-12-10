@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.7
+// @version 1.10.8
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.7';
+var SCRIPT_VERSION = '1.10.8';
 
 function loadStore() {
 try {
@@ -1040,6 +1040,44 @@ try { runShipAutomation(); } catch (e) {}
 initPanel();
 try { initLabelPrint(); } catch (e) {}
 try { initDestAugment(); } catch (e) {}
+try { checkForUpdate(); } catch (e) {}
+}
+// ---- 新しい版の確認（GitHub rawのキャッシュを避けて取得し、あれば右下で知らせる） ----
+function checkForUpdate() {
+var KEY = 'mss-update-check';
+var last = 0;
+try { last = parseInt(localStorage.getItem(KEY) || '0', 10); } catch (e) {}
+if (Date.now() - last < 10 * 60 * 1000) return;
+try { localStorage.setItem(KEY, String(Date.now())); } catch (e) {}
+var url = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js';
+fetch(url + '?t=' + Date.now()).then(function (r) { return r.text(); }).then(function (text) {
+var m = text.match(/\/\/ @version\s+(\d+(?:\.\d+)*)/);
+if (!m) return;
+var newer = m[1].split('.').map(Number);
+var cur = SCRIPT_VERSION.split('.').map(Number);
+var isNewer = false;
+for (var i = 0; i < Math.max(newer.length, cur.length); i++) {
+if ((newer[i] || 0) > (cur[i] || 0)) { isNewer = true; break; }
+if ((newer[i] || 0) < (cur[i] || 0)) break;
+}
+if (!isNewer) return;
+var bar = document.createElement('div');
+bar.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:1000001;background:#1f2937;color:#fff;border-radius:10px;padding:12px 14px;font-family:sans-serif;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.3);display:flex;gap:10px;align-items:center;';
+var msg = document.createElement('span');
+msg.textContent = '発送待ちまとめ v' + m[1] + ' が出ています（今 v' + SCRIPT_VERSION + '）';
+var btn = document.createElement('button');
+btn.type = 'button';
+btn.textContent = '更新する';
+btn.style.cssText = 'padding:7px 14px;border:none;border-radius:7px;background:#176743;color:#fff;font-weight:bold;cursor:pointer;';
+btn.addEventListener('click', function () { window.open(url + '?t=' + Date.now(), '_blank'); });
+var close = document.createElement('button');
+close.type = 'button';
+close.textContent = '×';
+close.style.cssText = 'padding:4px 8px;border:none;border-radius:7px;background:transparent;color:#fff;cursor:pointer;font-size:15px;';
+close.addEventListener('click', function () { bar.remove(); });
+bar.append(msg, btn, close);
+document.body.appendChild(bar);
+}).catch(function () {});
 }
 // ---- お届け先タブの氏名の下にニックネーム・数量・購入日時を足す ----
 function fmtDateTime(sec) {
