@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         棚卸し・在庫管理
 // @namespace    https://taka5318.github.io/inventory-scanner/
-// @version      1.1.0
+// @version      1.1.1
 // @description  JANバーコードを連続スキャンして数量を蓄積する棚卸し・在庫管理。商品名/ASINと購入履歴（購入日・金額）はASINスキャナーと同じGAS経由で取得します（GAS URLは各自設定）。
 // @author       Muse
 // @match        https://taka5318.github.io/inventory-scanner/*
@@ -22,7 +22,7 @@
 (function () {
 'use strict';
 
-var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.1.0';
+var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.1.1';
 var RAW_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/inventory.user.js';
 var KEYS = { items: 'inv.items.v1', cache: 'inv.janCache.v1', gas: 'inv.gasUrl.v1' };
 var MAX_QTY = 999999;
@@ -660,7 +660,7 @@ function buildUi() {
   document.head.appendChild(h('meta', { charset: 'utf-8' }));
   document.head.appendChild(h('meta', { name: 'viewport', content: 'width=device-width, initial-scale=1' }));
   document.head.appendChild(style);
-  document.title = '棚卸し・在庫管理';
+  document.title = '棚卸し・在庫管理 v' + VERSION;
   document.documentElement.removeAttribute('style');
   document.documentElement.className = '';
   document.body.removeAttribute('style');
@@ -670,8 +670,7 @@ function buildUi() {
   els.updateBtn = h('button', { class: 'sub small', text: '更新を確認', onclick: checkUpdate });
   els.updateNote = h('span', { class: 'ver' });
   var header = h('header', {},
-    h('h1', { text: '棚卸し・在庫管理' }),
-    h('span', { class: 'ver', text: 'v' + VERSION }),
+    h('h1', { text: '棚卸し・在庫管理 v' + VERSION }),
     els.updateBtn, els.updateNote);
 
   // 設定
