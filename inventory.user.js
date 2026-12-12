@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         棚卸し・在庫管理
 // @namespace    https://taka5318.github.io/inventory-scanner/
-// @version      1.1.1
-// @description  JANバーコードを連続スキャンして数量を蓄積する棚卸し・在庫管理。商品名/ASINと購入履歴（購入日・金額）はASINスキャナーと同じGAS経由で取得します（GAS URLは各自設定）。
+// @version      1.2.0
+// @description  JANバーコードを連続スキャンして数量を蓄積する棚卸し・在庫管理。商品名/ASINと購入履歴（購入日・金額）はASINスキャナーと同じGAS経由で自動取得し、在庫はスプレッドシートへ自動で蓄積します（GAS URLは各自設定）。
 // @author       Muse
 // @match        https://taka5318.github.io/inventory-scanner/*
 // @match        https://taka5318.github.io/inventory-scanner
@@ -22,11 +22,15 @@
 (function () {
 'use strict';
 
-var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.1.1';
+var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.2.0';
 var RAW_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/inventory.user.js';
-var KEYS = { items: 'inv.items.v1', cache: 'inv.janCache.v1', gas: 'inv.gasUrl.v1' };
+var SHEET_GAS_CODE_URL = 'https://github.com/taka5318/mercari-shops-scripts/blob/main/inventory-sheet.gs';
+var KEYS = { items: 'inv.items.v1', cache: 'inv.janCache.v1', gas: 'inv.gasUrl.v1',
+  sheetGas: 'inv.sheetGasUrl.v1', sheetLink: 'inv.sheetLink.v1', synced: 'inv.sheetSynced.v1' };
 var MAX_QTY = 999999;
 var MAX_PRICE = 100000000;
+var SYNC_BATCH = 200;        // 1回の送信で扱う行数
+var SYNC_DELAY = 2500;       // 連続スキャンをまとめて送るための待ち時間(ms)
 
 // ---------- 純粋ロジック（Nodeテスト対象） ----------
 
@@ -225,22 +229,91 @@ function normalizeHistoryCandidates(body) {
   return deduped;
 }
 
-// 履歴候補を自動反映してよいか。
-// 条件: 候補が仕入れシート由来の1件だけ / 金額・日付が有効 /
-//       スキャン時に購入日・金額が既定値のまま（手入力されていない）
+// 自動反映する購入履歴候補を選ぶ。無ければ null。
+// 条件: スキャン時に購入日・金額が既定値のまま（手入力されていない）/
+//       仕入れシート由来で金額・日付が有効な候補がある。
+// 複数あるときは、スキャン日以前で最も新しい仕入れを選ぶ（無ければ最新）。
+// 領収書(Gmail)は注文合計で1個あたりの金額ではないため、自動では選ばない。
+function pickAutoHistoryCandidate(item, candidates) {
+  if (!item || !item.autoHistoryEligible) return null;
+  if (item.unitPrice != null) return null;
+  if (item.purchaseDate !== item.scanDateDefault) return null;
+  var usable = (candidates || []).filter(function (c) {
+    return c && c.source === 'shiire' && c.price > 0 && !!c.date;
+  });
+  if (!usable.length) return null;
+  usable = usable.slice().sort(function (a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
+  var limit = item.scanDateDefault || '';
+  for (var i = 0; i < usable.length; i++) {
+    if (!limit || usable[i].date <= limit) return usable[i];
+  }
+  return usable[0];
+}
+
 function shouldAutoApplyHistory(item, candidates) {
-  if (!item || !item.autoHistoryEligible) return false;
-  if (item.unitPrice != null) return false;
-  if (item.purchaseDate !== item.scanDateDefault) return false;
-  if (!candidates || candidates.length !== 1) return false;
-  var c = candidates[0];
-  return c.source === 'shiire' && c.price > 0 && !!c.date;
+  return !!pickAutoHistoryCandidate(item, candidates);
+}
+
+// ---------- スプシ同期（純粋ロジック） ----------
+
+// スプシへ送る1行分。数量・金額などが変わったかの判定にも使う
+function itemToSheetRow(it) {
+  return {
+    id: String(it.id),
+    name: it.name || '',
+    asin: it.asin || '',
+    jan: it.jan || '',
+    purchaseDate: it.purchaseDate || '',
+    unitPrice: it.unitPrice == null ? null : it.unitPrice,
+    quantity: Number(it.quantity) || 0,
+    priceNote: it.priceNote || '',
+    updatedAt: it.updatedAt || '',
+  };
+}
+
+function sheetRowKey(row) {
+  return JSON.stringify([row.name, row.asin, row.jan, row.purchaseDate,
+    row.unitPrice == null ? null : row.unitPrice, row.quantity, row.priceNote || '']);
+}
+
+// 前回スプシへ送った内容(synced: {id: row})との差分。
+// この端末で送ったことのない行は消さないので、空の端末から同期してもスプシは消えない
+function diffForSync(items, synced) {
+  synced = synced || {};
+  var upserts = [], deletes = [], seen = {};
+  (items || []).forEach(function (it) {
+    var row = itemToSheetRow(it);
+    if (seen[row.id]) return;
+    seen[row.id] = true;
+    var prev = synced[row.id];
+    if (!prev || sheetRowKey(prev) !== sheetRowKey(row)) {
+      upserts.push({ row: row, prevQuantity: prev ? prev.quantity : null });
+    }
+  });
+  Object.keys(synced).forEach(function (id) {
+    if (!seen[id]) deletes.push(synced[id]);
+  });
+  return { upserts: upserts, deletes: deletes };
+}
+
+// 差分を1回の送信分に切り出す
+function takeSyncBatch(diff, limit) {
+  var up = diff.upserts.slice(0, limit);
+  var del = diff.deletes.slice(0, Math.max(0, limit - up.length));
+  return {
+    upserts: up,
+    deletes: del,
+    payloadUpserts: up.map(function (u) {
+      return Object.assign({}, u.row, { prevQuantity: u.prevQuantity });
+    }),
+  };
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { isValidGtin, normalizeCode, toCheckedJan, toHalfWidthDigits, extractGasUrl,
     sameLot, addToItems, mergeIntoExistingLot, itemsToCsv, parseCsv, parseMoney,
-    normalizeDateStr, compareVersion, normalizeHistoryCandidates, shouldAutoApplyHistory };
+    normalizeDateStr, compareVersion, normalizeHistoryCandidates, shouldAutoApplyHistory,
+    pickAutoHistoryCandidate, itemToSheetRow, sheetRowKey, diffForSync, takeSyncBatch };
 }
 if (typeof document === 'undefined') return;
 
@@ -291,8 +364,13 @@ var state = {
   historyRunningId: null,
   historyCache: {},   // セッション内キャッシュ: key -> candidates
   idSeq: 0,
+  sheetGasUrl: '',    // スプシ連携用GASのURL
+  sheetLink: '',      // スプレッドシート本体のURL（ボタン用）
+  synced: loadJson(KEYS.synced, {}, function (v) { return v && typeof v === 'object' && !Array.isArray(v); }),
 };
 try { state.gasUrl = GM_getValue(KEYS.gas, '') || ''; } catch (e) {}
+try { state.sheetGasUrl = GM_getValue(KEYS.sheetGas, '') || ''; } catch (e) {}
+try { state.sheetLink = GM_getValue(KEYS.sheetLink, '') || ''; } catch (e) {}
 state.idSeq = state.items.reduce(function (m, it) { return Math.max(m, it.id || 0); }, 0);
 // 取得中状態はキューと一緒に消えるので、起動時に未取得へ戻す
 state.items.forEach(function (it) {
@@ -303,8 +381,13 @@ state.items.forEach(function (it) {
 function persist() {
   saveJson(KEYS.items, state.items);
   saveJson(KEYS.cache, state.cache);
+  scheduleSync();
 }
 function persistGas() { try { GM_setValue(KEYS.gas, state.gasUrl); } catch (e) {} }
+function persistSheet() {
+  try { GM_setValue(KEYS.sheetGas, state.sheetGasUrl); } catch (e) {}
+  try { GM_setValue(KEYS.sheetLink, state.sheetLink); } catch (e) {}
+}
 
 // IDは再利用しない（削除後に待機中ジョブが別行へ適用される事故防止）
 function nextId() {
@@ -338,6 +421,24 @@ if (typeof GM_addValueChangeListener === 'function') {
       if (!remote) return;
       try { state.cache = JSON.parse(newV || '{}'); } catch (e) {}
     });
+    // 別タブが送信済みにした行を二重送信しない
+    GM_addValueChangeListener(KEYS.synced, function (k, oldV, newV, remote) {
+      if (!remote) return;
+      try {
+        var v = JSON.parse(newV || '{}');
+        if (v && typeof v === 'object' && !Array.isArray(v)) { state.synced = v; renderSyncStatus(); }
+      } catch (e) {}
+    });
+    GM_addValueChangeListener(KEYS.sheetLink, function (k, oldV, newV, remote) {
+      if (!remote) return;
+      state.sheetLink = newV || '';
+      renderSyncStatus();
+    });
+    GM_addValueChangeListener(KEYS.sheetGas, function (k, oldV, newV, remote) {
+      if (!remote) return;
+      state.sheetGasUrl = newV || '';
+      renderSyncStatus();
+    });
   } catch (e) {}
 }
 
@@ -362,18 +463,22 @@ function h(tag, attrs) {
 
 // ---------- GAS通信（GM_xmlhttpRequestでCORS回避） ----------
 
-function gasGet(params) {
+// opts: {params, body, timeout, badResponse}。body があれば POST（text/plain でJSON送信）
+function gasRequest(baseUrl, opts) {
+  opts = opts || {};
   return new Promise(function (resolve, reject) {
-    if (!state.gasUrl) { reject(new Error('GAS URLが未設定です')); return; }
-    var url = state.gasUrl + (state.gasUrl.indexOf('?') >= 0 ? '&' : '?')
-      + new URLSearchParams(params).toString();
-    GM_xmlhttpRequest({
-      method: 'GET', url: url, timeout: 30000,
+    if (!baseUrl) { reject(new Error('GAS URLが未設定です')); return; }
+    var url = baseUrl;
+    if (opts.params) {
+      url += (baseUrl.indexOf('?') >= 0 ? '&' : '?') + new URLSearchParams(opts.params).toString();
+    }
+    var req = {
+      method: opts.body ? 'POST' : 'GET', url: url, timeout: opts.timeout || 30000,
       onload: function (res) {
         if (res.status < 200 || res.status >= 300) { reject(new Error('GAS HTTP ' + res.status)); return; }
         var body;
         try { body = JSON.parse(res.responseText); }
-        catch (e) { reject(new Error('GASの応答が不正です')); return; }
+        catch (e) { reject(new Error(opts.badResponse || 'GASの応答が不正です')); return; }
         if (!body || typeof body !== 'object' || !body.ok) {
           reject(new Error((body && body.error) || 'GASで取得に失敗しました'));
           return;
@@ -383,9 +488,21 @@ function gasGet(params) {
       onerror: function () { reject(new Error('GASに接続できませんでした')); },
       ontimeout: function () { reject(new Error('GASがタイムアウトしました')); },
       onabort: function () { reject(new Error('GAS通信が中断されました')); },
-    });
+    };
+    if (opts.body) {
+      // GASのdoPostはtext/plainで受けるとプリフライト無しで e.postData.contents に入る
+      req.headers = { 'Content-Type': 'text/plain;charset=utf-8' };
+      req.data = JSON.stringify(opts.body);
+    }
+    GM_xmlhttpRequest(req);
   });
 }
+
+function gasGet(params) {
+  return gasRequest(state.gasUrl, { params: params });
+}
+
+var SHEET_BAD_RESPONSE = 'スプシ連携GASの応答が不正です（デプロイの「アクセスできるユーザー」が「全員」か確認してください）';
 
 // ---------- 商品名/ASIN取得 ----------
 
@@ -525,11 +642,20 @@ function pumpHistoryQueue() {
   if (!job) return;
   var item = findItem(job.id);
   if (!item) { pumpHistoryQueue(); return; }
+  // 待っている間に商品名・ASINが埋まっていたら、今の内容で問い合わせる
+  job.key = historyKey(item);
   state.historyBusy = true;
   state.historyRunningId = job.id;
   var done = function () {
     state.historyBusy = false;
     state.historyRunningId = null;
+    // 取得中に商品名・ASINが埋まって結果が捨てられたら、新しい内容で取り直す
+    // （以前はここで再取得されず「購入履歴を確認中…」のまま止まっていた）
+    var cur = findItem(job.id);
+    if (cur && cur.historyStatus === 'pending' && historyKey(cur) !== job.key) {
+      cur.historyStatus = 'none';
+      queueHistory(cur, false);
+    }
     persist(); render(); pumpHistoryQueue();
   };
   fetchHistory(item, job).then(done, done);
@@ -567,8 +693,9 @@ function applyHistoryCandidates(item, key, candidates) {
   item.historyKey = key;
   item.historyCandidates = candidates;
   item.historyStatus = 'ok';
-  if (shouldAutoApplyHistory(item, candidates)) {
-    applyHistoryCandidate(item, candidates[0], true);
+  var pick = pickAutoHistoryCandidate(item, candidates);
+  if (pick) {
+    applyHistoryCandidate(item, pick, true);
   } else {
     persist(); render();
   }
@@ -587,9 +714,13 @@ function historyCandidateLabel(c) {
 }
 
 function applyHistoryCandidate(item, cand, auto) {
+  // 別の候補へ差し替えるときも、取り消しで戻る先は反映前の値のままにする
+  var prev = item.historyApplied;
   item.historyApplied = {
-    prevDate: item.purchaseDate, prevPrice: item.unitPrice,
-    prevNote: item.priceNote || '', auto: !!auto,
+    prevDate: prev ? prev.prevDate : item.purchaseDate,
+    prevPrice: prev ? prev.prevPrice : item.unitPrice,
+    prevNote: prev ? (prev.prevNote || '') : (item.priceNote || ''),
+    auto: !!auto,
     label: historyCandidateLabel(cand),
   };
   if (cand.date) item.purchaseDate = cand.date;
@@ -614,6 +745,183 @@ function revertHistory(item) {
   mergeIntoExistingLot(state.items, item);
   persist(); render();
   toast('履歴反映を取り消しました。');
+}
+
+// ---------- スプシ同期 ----------
+// 在庫が変わるたび（persist）に少し待ってから、前回送信分との差分だけをGASへPOSTする。
+// 失敗しても差分は消えないので、次の変更・再読み込み・自動再試行で送り直す。
+
+var sync = { timer: null, timerAt: 0, busy: false, failCount: 0, lastAt: null, lastError: '' };
+
+function deviceLabel() {
+  var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua)) return 'iPad';
+  if (/Android/.test(ua)) return 'Android';
+  if (/Windows/.test(ua)) return 'Windows';
+  if (/Mac/.test(ua)) return 'Mac';
+  return 'ブラウザ';
+}
+
+function retryDelay() {
+  return Math.min(300000, 15000 * Math.pow(2, Math.max(0, sync.failCount - 1)));
+}
+
+// delay省略時は通常の待ち時間。失敗中は再試行の予定を前倒ししない
+function scheduleSync(delay) {
+  if (!state.sheetGasUrl) return;
+  var wait = delay == null ? SYNC_DELAY : delay;
+  if (delay == null && sync.failCount > 0) {
+    if (sync.timer) return;
+    wait = retryDelay();
+  }
+  clearTimeout(sync.timer);
+  sync.timerAt = Date.now() + wait;
+  sync.timer = setTimeout(flushSync, wait);
+}
+
+function pendingSyncCount() {
+  var d = diffForSync(state.items, state.synced);
+  return d.upserts.length + d.deletes.length;
+}
+
+function flushSync() {
+  clearTimeout(sync.timer);
+  sync.timer = null;
+  if (!state.sheetGasUrl) { renderSyncStatus(); return; }
+  if (sync.busy) { scheduleSync(); return; }
+  var diff = diffForSync(state.items, state.synced);
+  if (!diff.upserts.length && !diff.deletes.length) { renderSyncStatus(); return; }
+  var batch = takeSyncBatch(diff, SYNC_BATCH);
+  var urlAtStart = state.sheetGasUrl;
+  sync.busy = true;
+  renderSyncStatus();
+  gasRequest(urlAtStart, {
+    body: { action: 'sync', device: deviceLabel(), upserts: batch.payloadUpserts, deletes: batch.deletes },
+    timeout: 90000, badResponse: SHEET_BAD_RESPONSE,
+  }).then(function (body) {
+    if (state.sheetGasUrl !== urlAtStart) return;   // 送信中に連携先が変わった
+    batch.upserts.forEach(function (u) { state.synced[u.row.id] = u.row; });
+    batch.deletes.forEach(function (r) { delete state.synced[r.id]; });
+    saveJson(KEYS.synced, state.synced);
+    if (body.sheetUrl) setSheetLink(body.sheetUrl);
+    sync.failCount = 0;
+    sync.lastError = '';
+    sync.lastAt = new Date();
+  }).catch(function (e) {
+    sync.failCount++;
+    sync.lastError = (e && e.message) || '送信に失敗しました';
+  }).then(function () {
+    sync.busy = false;
+    if (sync.lastError) scheduleSync(retryDelay());
+    else if (pendingSyncCount()) scheduleSync(300);
+    renderSyncStatus();
+  });
+}
+
+function setSheetLink(url) {
+  if (!/^https:\/\/docs\.google\.com\/spreadsheets\//.test(String(url || ''))) return;
+  if (state.sheetLink === url) return;
+  state.sheetLink = url;
+  persistSheet();
+  renderSyncStatus();
+}
+
+function saveSheetGas() {
+  var url = extractGasUrl(els.sheetInput.value);
+  if (!url) { toast('スプシ連携GASのURLとして読み取れませんでした。'); return; }
+  if (url === state.gasUrl) {
+    toast('ASINスキャナーのGASとは別の、スプシ連携用GASのURLを貼り付けてください。');
+    return;
+  }
+  els.sheetSaveBtn.disabled = true;
+  els.sheetStatus.textContent = '接続を確認中…';
+  gasRequest(url, { params: { action: 'ping' }, timeout: 60000, badResponse: SHEET_BAD_RESPONSE })
+    .then(function (body) {
+      if (!body.inventorySheet) throw new Error('棚卸しスプシ用のGASではないようです（inventory-sheet.gs をデプロイしたURLか確認してください）');
+      if (url !== state.sheetGasUrl) {
+        // 連携先が変わったら、新しいスプシへ全件送り直す
+        state.synced = {};
+        saveJson(KEYS.synced, state.synced);
+        state.sheetLink = '';
+      }
+      state.sheetGasUrl = url;
+      sync.failCount = 0; sync.lastError = '';
+      persistSheet();
+      setSheetLink(body.sheetUrl);
+      els.sheetInput.value = '';
+      toast('スプシ連携を保存しました。在庫を送信します。');
+      flushSync();
+    })
+    .catch(function (e) {
+      toast('スプシ連携の確認に失敗しました: ' + e.message);
+    })
+    .then(function () {
+      els.sheetSaveBtn.disabled = false;
+      renderSyncStatus();
+    });
+}
+
+function clearSheetGas() {
+  if (!state.sheetGasUrl && !state.sheetLink) return;
+  if (!confirm('スプシ連携を解除しますか？（スプレッドシートの中身は消えません）')) return;
+  clearTimeout(sync.timer);
+  sync.timer = null;
+  state.sheetGasUrl = '';
+  state.sheetLink = '';
+  state.synced = {};
+  sync.failCount = 0; sync.lastError = ''; sync.lastAt = null;
+  saveJson(KEYS.synced, state.synced);
+  persistSheet();
+  renderSyncStatus();
+  toast('スプシ連携を解除しました。');
+}
+
+function syncNow() {
+  if (!state.sheetGasUrl) { toast('先にスプシ連携GASのURLを登録してください。'); return; }
+  sync.failCount = 0;
+  if (!pendingSyncCount()) { toast('スプシは最新です。'); renderSyncStatus(); return; }
+  flushSync();
+}
+
+// スプシ側で行を消してしまった等のときに、この端末の在庫を全件送り直す（他端末の行は消さない）
+function resendAll() {
+  if (!state.sheetGasUrl) { toast('先にスプシ連携GASのURLを登録してください。'); return; }
+  if (!confirm('この端末の在庫' + state.items.length + '行をスプシへ送り直しますか？')) return;
+  state.synced = {};
+  saveJson(KEYS.synced, state.synced);
+  sync.failCount = 0;
+  flushSync();
+}
+
+function timeStr(d) {
+  var p = function (n) { return String(n).padStart(2, '0'); };
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function renderSyncStatus() {
+  if (!els.sheetStatus) return;
+  var linked = !!state.sheetLink;
+  [els.sheetBtnHeader, els.sheetBtnList].forEach(function (a) {
+    if (!a) return;
+    a.hidden = !linked;
+    if (linked) a.href = state.sheetLink;
+  });
+  if (!state.sheetGasUrl) {
+    els.sheetStatus.textContent = 'スプシ連携は未設定です。設定すると在庫一覧と更新履歴がスプレッドシートへ自動で蓄積されます。';
+    els.sheetStatus.className = 'hint';
+    return;
+  }
+  var pending = pendingSyncCount();
+  var text;
+  if (sync.busy) text = 'スプシへ送信中…（未送信 ' + pending + '件）';
+  else if (sync.lastError) {
+    text = 'スプシへの送信に失敗: ' + sync.lastError + '（未送信 ' + pending + '件。'
+      + (sync.timer ? Math.max(1, Math.round((sync.timerAt - Date.now()) / 1000)) + '秒後に' : '') + '自動で再試行します）';
+  } else if (pending) text = 'スプシ連携中。未送信 ' + pending + '件（まもなく自動送信）';
+  else text = 'スプシ連携中。すべて反映済み' + (sync.lastAt ? '（最終送信 ' + timeStr(sync.lastAt) + '）' : '');
+  els.sheetStatus.textContent = text;
+  els.sheetStatus.className = 'hint' + (sync.lastError ? ' sync-error' : '');
 }
 
 // ---------- 画面 ----------
@@ -655,6 +963,11 @@ function buildUi() {
     '#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#222;color:#fff;',
     'padding:10px 18px;border-radius:8px;font-size:14px;z-index:99;max-width:90vw}',
     '.hint{font-size:12px;color:#666;margin-top:6px}',
+    '.hint.sync-error{color:#b00020}',
+    'a.sheet-btn{display:inline-block;font-size:14px;padding:8px 14px;border-radius:6px;text-decoration:none;',
+    'background:#188038;color:#fff;border:1px solid #188038;font-weight:bold}',
+    'a.sheet-btn[hidden]{display:none}',
+    'header a.sheet-btn{margin-left:auto;background:#fff;color:#188038;border-color:#fff}',
   ].join('\n') });
   document.head.innerHTML = '';
   document.head.appendChild(h('meta', { charset: 'utf-8' }));
@@ -669,9 +982,13 @@ function buildUi() {
 
   els.updateBtn = h('button', { class: 'sub small', text: '更新を確認', onclick: checkUpdate });
   els.updateNote = h('span', { class: 'ver' });
+  var sheetLinkAttrs = function () {
+    return { class: 'sheet-btn', text: 'スプシを開く', target: '_blank', rel: 'noopener', hidden: '' };
+  };
+  els.sheetBtnHeader = h('a', sheetLinkAttrs());
   var header = h('header', {},
     h('h1', { text: '棚卸し・在庫管理 v' + VERSION }),
-    els.updateBtn, els.updateNote);
+    els.updateBtn, els.updateNote, els.sheetBtnHeader);
 
   // 設定
   els.gasStatus = h('div', { class: 'hint' });
@@ -687,6 +1004,24 @@ function buildUi() {
       h('button', { class: 'sub', text: '未取得をまとめて取得', onclick: function () { fetchAllMissing(false); } })),
     h('div', { class: 'hint' },
       'GAS URLはこの端末のTampermonkey内だけに保存され、画面には表示されません。', els.tokens));
+
+  // スプシ連携
+  els.sheetStatus = h('div', { class: 'hint' });
+  els.sheetInput = h('input', { type: 'text', placeholder: 'スプシ連携用GASのウェブアプリURLを貼り付け',
+    style: 'flex:1;min-width:260px', autocomplete: 'off' });
+  els.sheetSaveBtn = h('button', { text: '保存', onclick: saveSheetGas });
+  var sheetSection = h('section', {},
+    h('h2', { text: 'スプシ連携（在庫の自動蓄積）' }),
+    els.sheetStatus,
+    h('div', { class: 'row' }, els.sheetInput, els.sheetSaveBtn,
+      h('button', { class: 'sub', text: '解除', onclick: clearSheetGas }),
+      h('button', { class: 'sub', text: '今すぐ送信', onclick: syncNow }),
+      h('button', { class: 'sub', text: '全件を送り直す', onclick: resendAll })),
+    h('div', { class: 'hint' },
+      '在庫の追加・数量変更・編集・削除は数秒後に自動でスプシへ送られ、「在庫一覧」シートが最新に、'
+      + '「更新履歴」シートに変更が1行ずつ蓄積されます。GASのコードは ',
+      h('a', { href: SHEET_GAS_CODE_URL, target: '_blank', rel: 'noopener', text: 'inventory-sheet.gs' }),
+      ' を新しいスプレッドシートの Apps Script に貼り付けてウェブアプリとしてデプロイしてください。'));
 
   // スキャン
   els.scanJan = h('input', { id: 'scan-jan', type: 'text', inputmode: 'numeric',
@@ -712,7 +1047,7 @@ function buildUi() {
       h('label', {}, '金額（1個）', els.scanPrice),
       h('label', {}, '購入日', els.scanDate),
       h('button', { text: '追加', onclick: addScan })),
-    h('div', { class: 'hint', text: 'バーコードスキャナーで連続スキャンすると数量が蓄積されます。ものが多いときは数量を手打ちして1回スキャンしてください（数量は追加後に1に戻ります）。同じJAN・購入日・金額は合算、違うロットは別行になります。購入日・金額を未指定でスキャンすると、購入履歴（仕入れシート／Gmail領収書）から候補を表示し、候補が1件だけなら自動で反映します。' }));
+    h('div', { class: 'hint', text: 'バーコードスキャナーで連続スキャンすると数量が蓄積されます。ものが多いときは数量を手打ちして1回スキャンしてください（数量は追加後に1に戻ります）。同じJAN・購入日・金額は合算、違うロットは別行になります。購入日・金額を未指定でスキャンすると、購入履歴（仕入れシート／Gmail領収書）を自動で調べ、仕入れシートの記録があれば購入日・金額を自動で反映します（複数あればスキャン日以前で最新のもの。他の候補にはクリックで差し替え可）。領収書は注文合計のため、クリックした場合のみ反映します。' }));
 
   // 手入力
   els.mName = h('input', { type: 'text', placeholder: '商品名', style: 'flex:1;min-width:200px' });
@@ -731,9 +1066,10 @@ function buildUi() {
   els.file.addEventListener('change', importCsv);
   els.totals = h('div', { class: 'totals' });
   els.tbody = h('tbody');
+  els.sheetBtnList = h('a', sheetLinkAttrs());
   var list = h('section', {},
     h('h2', { text: '在庫一覧' }),
-    h('div', { class: 'row' }, els.search, els.totals,
+    h('div', { class: 'row' }, els.search, els.totals, els.sheetBtnList,
       h('button', { class: 'sub', text: 'CSV書き出し', onclick: exportCsv }),
       h('button', { class: 'sub', text: 'CSV取り込み', onclick: function () { els.file.click(); } }),
       els.file),
@@ -746,7 +1082,7 @@ function buildUi() {
 
   els.toast = h('div', { id: 'toast', hidden: '' });
   document.body.appendChild(header);
-  document.body.appendChild(h('main', {}, scan, settings, manual, list));
+  document.body.appendChild(h('main', {}, scan, settings, sheetSection, manual, list));
   document.body.appendChild(els.toast);
 
   var coarsePointer = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
@@ -808,6 +1144,23 @@ function buildUi() {
   render();
   if (loadWarning) toast(loadWarning);
   els.scanJan.focus();
+  autoFetchOnStartup();
+  if (state.sheetGasUrl) scheduleSync(1500);
+  // タブを離れるときは待たずに送る（閉じる前に送り切るため）
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden' && sync.timer && !sync.busy && !sync.failCount) flushSync();
+  });
+}
+
+// 前回取得しきれなかった行（取得中に閉じた等）の商品名・購入履歴を、起動時に自動で取りにいく
+function autoFetchOnStartup() {
+  if (!state.gasUrl) return;
+  state.items.forEach(function (it) {
+    if (it.jan && it.lookupStatus === 'none' && (!it.name || !it.asin)) queueLookup(it, {});
+    if ((it.jan || it.asin || it.name) && (!it.historyStatus || it.historyStatus === 'none')) {
+      queueHistory(it, false);
+    }
+  });
 }
 
 function render() {
@@ -817,6 +1170,7 @@ function render() {
     : 'GAS未設定です。蓄積と手入力は使えます。商品名・ASIN・購入履歴の自動取得にはGAS URLを登録してください。';
   els.tokens.textContent = state.tokensLeft == null ? '' : ' Keepaトークン残り: ' + state.tokensLeft;
   renderList();
+  renderSyncStatus();
 }
 
 function statusText(it) {
@@ -887,9 +1241,19 @@ function historyCell(it) {
   var box = h('div', { class: 'history' });
   if (it.historyApplied) {
     box.appendChild(h('div', { class: 'status',
-      text: '履歴から反映済み: ' + it.historyApplied.label }));
+      text: (it.historyApplied.auto ? '履歴から自動反映: ' : '履歴から反映済み: ') + it.historyApplied.label }));
     box.appendChild(h('button', { class: 'sub small', text: '反映を取り消す',
       onclick: function () { revertHistory(it); } }));
+    var others = (it.historyCandidates || []).filter(function (c) {
+      return historyCandidateLabel(c) !== it.historyApplied.label;
+    });
+    if (others.length) {
+      box.appendChild(h('div', { class: 'status', text: '他の候補（クリックで差し替え）' }));
+      others.forEach(function (c) {
+        box.appendChild(h('button', { class: 'cand small', text: historyCandidateLabel(c),
+          onclick: function () { applyHistoryCandidate(it, c, false); } }));
+      });
+    }
     return box;
   }
   if (it.historyStatus === 'pending') {
