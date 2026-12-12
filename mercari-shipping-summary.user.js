@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.10
+// @version 1.10.11
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.10';
+var SCRIPT_VERSION = '1.10.11';
 
 function loadStore() {
 try {
@@ -712,8 +712,8 @@ var totalQty = list.reduce(function (s, o) { return s + (o.qty || 1); }, 0);
 var now = new Date();
 var dateStr = now.getFullYear() + '/' + (now.getMonth() + 1) + '/' + now.getDate() + ' ' + ('0' + now.getHours()).slice(-2) + ':' + ('0' + now.getMinutes()).slice(-2);
 var html = '<div class="head"><b>発送確認リスト</b>' + dateStr + '　' + list.length + '件・' + totalQty + '個　※封の前に商品名・個数を声に出して確認。同じ購入者はまとめて1梱包</div>';
-html += '<table><colgroup><col style="width:16pt"><col style="width:32%"><col style="width:16%"><col><col style="width:34pt"></colgroup>'
-+ '<thead><tr class="colhead"><th class="ck">✓</th><th>発送先住所</th><th>ニックネーム</th><th>商品名</th><th class="num">個数</th></tr></thead><tbody>';
+html += '<table><colgroup><col style="width:16pt"><col style="width:30%"><col style="width:15%"><col style="width:52pt"><col><col style="width:34pt"></colgroup>'
++ '<thead><tr class="colhead"><th class="ck">✓</th><th>発送先住所</th><th>ニックネーム</th><th>略記号</th><th>商品名</th><th class="num">個数</th></tr></thead><tbody>';
 groups.forEach(function (g, gi) {
 g.items.forEach(function (o, oi) {
 var name = (o.products && o.products.length) ? o.products.join(' / ') : (o.product || '');
@@ -721,11 +721,12 @@ html += '<tr' + (gi % 2 ? ' class="alt"' : '') + '>'
 + '<td class="ck">□</td>'
 + '<td>' + (oi === 0 ? escapeHtml(g.dest || destLabel(g)) + (g.names && g.names.length ? '<br>' + escapeHtml(g.names.join('・')) + ' 様' : '') : '') + '</td>'
 + '<td>' + (oi === 0 ? '<b>' + escapeHtml(g.buyer) + '</b>' : '') + '</td>'
++ '<td style="font-family:monospace;font-weight:bold;">' + escapeHtml(productCodeFor(name)) + '</td>'
 + '<td>' + escapeHtml(name) + '</td>'
 + '<td class="num"><b>' + (o.qty || 1) + '</b></td></tr>';
 });
 if (g.items.length > 1) {
-html += '<tr class="sum' + (gi % 2 ? ' alt' : '') + '"><td></td><td colspan="3" style="text-align:right;">合計（' + g.orders + '件）</td><td class="num"><b>' + g.qty + '</b></td></tr>';
+html += '<tr class="sum' + (gi % 2 ? ' alt' : '') + '"><td></td><td colspan="4" style="text-align:right;">合計（' + g.orders + '件）</td><td class="num"><b>' + g.qty + '</b></td></tr>';
 }
 });
 html += '</tbody></table>';
