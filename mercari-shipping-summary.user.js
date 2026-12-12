@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.8
+// @version 1.10.9
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.8';
+var SCRIPT_VERSION = '1.10.9';
 
 function loadStore() {
 try {
@@ -896,7 +896,7 @@ setPrintStyle('#mss-label-root{display:none}'
 + '#mss-label-root img{display:block;margin:0 auto}'
 + '#mss-label-root .num{font-family:monospace;font-weight:bold}'
 + '#mss-label-root .uke{font-size:7pt}'
-+ '#mss-label-root .code{font-family:monospace;font-weight:bold;font-size:13pt;letter-spacing:1px}'
++ '#mss-label-root .code{font-family:monospace;font-weight:bold;font-size:11pt;letter-spacing:0}'
 + '#mss-label-root .topmark{position:absolute;left:4mm;top:3mm;font-size:9pt}'
 + '@page{size:A4;margin:0}'
 + '}');
@@ -910,12 +910,12 @@ var col = s.pos % s.cols;
 var row = Math.floor(s.pos / s.cols);
 var x = s.left + col * s.w + (s.offX || 0);
 var y = s.top + row * s.h + (s.offY || 0);
-var imgW = s.w - 2.5;
-var imgH = Math.max(8, s.h - 11);
+var imgW = s.w - 10; // ずれ対策: 左右に約5mmの余白
+var imgH = Math.max(8, s.h - 15); // ずれ対策: 上下に余白
 var numPt = s.w >= 44 ? 7 : (s.w >= 38 ? 6 : 5.5);
 var html = '';
 if (s.topMark) html += '<div class="topmark">▲ 上</div>';
-html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;padding-top:1mm;box-sizing:border-box;">'
+html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;padding-top:3mm;box-sizing:border-box;">'
 + '<img src="' + barcode.src + '" style="width:' + imgW + 'mm;height:' + imgH + 'mm;">'
 + (barcode.number ? '<div class="num" style="font-size:' + numPt + 'pt;white-space:nowrap;line-height:1.25;">' + escapeHtml(barcode.number) + '</div>' : '')
 + '<div style="line-height:1.3;">'
