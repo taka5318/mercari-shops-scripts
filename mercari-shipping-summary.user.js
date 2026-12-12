@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.9
+// @version 1.10.10
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.9';
+var SCRIPT_VERSION = '1.10.10';
 
 function loadStore() {
 try {
@@ -498,6 +498,7 @@ html += '<details style="margin-top:8px;"><summary>注文ごとの明細を見�
 }
 html += '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">'
 + '<button type="button" data-ms="fullscreen" style="padding:6px 10px;cursor:pointer;font-weight:bold;">全画面で見る</button>'
++ '<button type="button" data-ms="print-confirm" style="padding:6px 10px;cursor:pointer;font-weight:bold;">🖨 確認用A4印刷</button>'
 + (destState.finished && dp.got < dp.total? '<button type="button" data-ms="dest" style="padding:6px 10px;cursor:pointer;">お届け先を再取得</button>': '')
 + '<button type="button" data-ms="pages" style="padding:6px 10px;cursor:pointer;">全ページ読み込む</button>'
 + '<button type="button" data-ms="products" style="padding:6px 10px;cursor:pointer;">商品名を取得</button>'
@@ -509,6 +510,7 @@ panel.innerHTML = html;
 table.parentElement.insertBefore(panel, table);
 
 panel.querySelector('[data-ms="fullscreen"]').addEventListener('click', openFullscreen);
+panel.querySelector('[data-ms="print-confirm"]').addEventListener('click', function () { printConfirmList(waitingOrders()); });
 var dlSel = panel.querySelector('[data-ms="deadline"]');
 if (dlSel) dlSel.addEventListener('change', function () { store.deadlineDays = parseInt(dlSel.value, 10); saveStore(store); render(); });
 var destBtn = panel.querySelector('[data-ms="dest"]');
@@ -585,6 +587,7 @@ html += '</tbody></table>';
 html += '<div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap;">'
 + '<button type="button" data-ms="copy-full" style="padding:10px 16px;cursor:pointer;">まとめをコピー</button>'
 + '<button type="button" data-ms="print-full" style="padding:10px 16px;cursor:pointer;">🖨 A4で印刷</button>'
++ '<button type="button" data-ms="print-confirm" style="padding:10px 16px;cursor:pointer;font-weight:bold;">🖨 確認用A4印刷（住所・ニックネーム・商品・個数）</button>'
 + '<button type="button" data-ms="close-full2" style="padding:10px 16px;cursor:pointer;">閉じる（Escでも閉じます）</button></div>';
 overlay.innerHTML = html;
 document.body.appendChild(overlay);
@@ -598,6 +601,7 @@ var t = summaryText(waitingOrders());
 if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t);
 });
 overlay.querySelector('[data-ms="print-full"]').addEventListener('click', function () { printList(waitingOrders()); });
+overlay.querySelector('[data-ms="print-confirm"]').addEventListener('click', function () { printConfirmList(waitingOrders()); });
 overlay.querySelectorAll('[data-ship]').forEach(function (b) {
 b.addEventListener('click', function () {
 try { sessionStorage.setItem(SHIP_KEY, JSON.stringify({ orderId: b.getAttribute('data-order'), method: b.getAttribute('data-ship') })); } catch (e) {}
@@ -696,6 +700,62 @@ root.id = 'mss-print-root';
 document.body.appendChild(root);
 }
 root.innerHTML = buildPrintHtml(list);
+window.print();
+}
+
+
+// ---- 確認用A4印刷（発送先住所・ニックネーム・商品名・個数） ----
+// 梱包・発送前の照合用。購入者ごとにまとめ、注文ごとに1行。チェック欄つき。
+function buildConfirmHtml(list) {
+var groups = groupByBuyer(list);
+var totalQty = list.reduce(function (s, o) { return s + (o.qty || 1); }, 0);
+var now = new Date();
+var dateStr = now.getFullYear() + '/' + (now.getMonth() + 1) + '/' + now.getDate() + ' ' + ('0' + now.getHours()).slice(-2) + ':' + ('0' + now.getMinutes()).slice(-2);
+var html = '<div class="head"><b>発送確認リスト</b>' + dateStr + '　' + list.length + '件・' + totalQty + '個　※封の前に商品名・個数を声に出して確認。同じ購入者はまとめて1梱包</div>';
+html += '<table><colgroup><col style="width:16pt"><col style="width:32%"><col style="width:16%"><col><col style="width:34pt"></colgroup>'
++ '<thead><tr class="colhead"><th class="ck">✓</th><th>発送先住所</th><th>ニックネーム</th><th>商品名</th><th class="num">個数</th></tr></thead><tbody>';
+groups.forEach(function (g, gi) {
+g.items.forEach(function (o, oi) {
+var name = (o.products && o.products.length) ? o.products.join(' / ') : (o.product || '');
+html += '<tr' + (gi % 2 ? ' class="alt"' : '') + '>'
++ '<td class="ck">□</td>'
++ '<td>' + (oi === 0 ? escapeHtml(g.dest || destLabel(g)) + (g.names && g.names.length ? '<br>' + escapeHtml(g.names.join('・')) + ' 様' : '') : '') + '</td>'
++ '<td>' + (oi === 0 ? '<b>' + escapeHtml(g.buyer) + '</b>' : '') + '</td>'
++ '<td>' + escapeHtml(name) + '</td>'
++ '<td class="num"><b>' + (o.qty || 1) + '</b></td></tr>';
+});
+if (g.items.length > 1) {
+html += '<tr class="sum' + (gi % 2 ? ' alt' : '') + '"><td></td><td colspan="3" style="text-align:right;">合計（' + g.orders + '件）</td><td class="num"><b>' + g.qty + '</b></td></tr>';
+}
+});
+html += '</tbody></table>';
+return html;
+}
+function printConfirmList(list) {
+setPrintStyle('#mss-print-root{display:none}'
++ '@media print{'
++ 'body>*:not(#mss-print-root){display:none!important}'
++ '#mss-print-root{display:block!important;font-family:sans-serif;color:#000;font-size:10pt;line-height:1.4}'
++ '#mss-print-root .head{margin:0 0 4pt;font-size:8pt}'
++ '#mss-print-root .head b{font-size:13pt;margin-right:6pt}'
++ '#mss-print-root table{border-collapse:collapse;width:100%;table-layout:fixed}'
++ '#mss-print-root thead{display:table-header-group}'
++ '#mss-print-root tr{break-inside:avoid}'
++ '#mss-print-root th,#mss-print-root td{border:0.5pt solid #888;padding:2.5pt 4pt;text-align:left;font-weight:normal;vertical-align:top;overflow-wrap:anywhere}'
++ '#mss-print-root .colhead th{border-bottom:1pt solid #000;font-size:9pt;font-weight:bold;background:#eee;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
++ '#mss-print-root .alt td{background:#f4f4f4;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
++ '#mss-print-root .sum td{border-top:1pt solid #000;font-weight:bold}'
++ '#mss-print-root .ck{text-align:center}'
++ '#mss-print-root .num{text-align:right;white-space:nowrap}'
++ '@page{size:A4;margin:10mm}'
++ '}');
+var root = document.getElementById('mss-print-root');
+if (!root) {
+root = document.createElement('div');
+root.id = 'mss-print-root';
+document.body.appendChild(root);
+}
+root.innerHTML = buildConfirmHtml(list);
 window.print();
 }
 
