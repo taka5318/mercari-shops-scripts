@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.11
+// @version      1.8.12
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -26,7 +26,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.8.11';
+  const VERSION = '1.8.12';
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari_shops_shipping.user.js';
   const HOST_ID = 'fc-shops-clickpost';
   const PREFIX = 'fc_clickpost_transfer_';
@@ -2248,11 +2248,14 @@
         + (info.number ? '<div style="font-family:monospace;font-weight:bold;font-size:7pt;white-space:nowrap;">' + esc(info.number) + '</div>' : '')
         + '<div><span class="code">' + esc(info.code) + (info.qty ? ' ×' + info.qty : '') + '</span>'
         + (info.uketsuke ? '　<span class="uke">受付番号 ' + esc(info.uketsuke) + '</span>' : '')
-        + '</div></div>';
+        + '</div>'
+        + (info.nick && normName(info.nick) !== normName(info.name) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
+        + '</div>';
     } else {
       root.innerHTML = '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;">'
         + '<img src="' + info.qr + '" style="width:' + qrMm + 'mm;height:' + qrMm + 'mm;">'
         + '<div><div class="code">' + esc(info.code) + (info.qty ? ' ×' + info.qty : '') + '</div>'
+        + (info.nick && normName(info.nick) !== normName(info.name) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
         + (info.uketsuke ? '<div class="uke">受付番号 ' + esc(info.uketsuke) + '</div>' : '')
         + '</div></div>';
     }
@@ -2294,7 +2297,11 @@
     const qtyInput = document.createElement('input');
     qtyInput.type = 'number'; qtyInput.min = '1'; qtyInput.value = info.qty || 1;
     qtyInput.style.cssText = 'width:64px;padding:7px;border:1px solid #bbb;border-radius:6px;font-size:15px;';
-    fields.append(codeInput, qtyInput);
+    const nickInput = document.createElement('input');
+    nickInput.value = info.nick || '';
+    nickInput.placeholder = 'ニックネーム';
+    nickInput.style.cssText = 'flex:1;padding:7px;border:1px solid #bbb;border-radius:6px;font-size:15px;';
+    fields.append(codeInput, qtyInput, nickInput);
     box.appendChild(fields);
     const guide = document.createElement('div');
     guide.textContent = '▲ シートの上辺（この向きで給紙）';
@@ -2334,6 +2341,7 @@
     if (!info.qr) { print.disabled = true; print.style.background = '#999'; }
     print.addEventListener('click', () => {
       info.code = codeInput.value.trim().toUpperCase();
+      info.nick = nickInput.value.trim();
       info.qty = Math.max(1, parseInt(qtyInput.value, 10) || 1);
       store.set(LABEL_KEY, { ...s, pos: (s.pos + 1) % (s.cols * s.rows) });
       ov.remove();
@@ -2738,6 +2746,7 @@
           name: page.name,
           uketsuke: page.uketsuke,
           matched,
+          nick: matched ? (matched.nick || '') : '',
           code: matched ? productCodeFor(matched.product) : '',
           qty: matched ? (matched.qty || 1) : 1
         });
