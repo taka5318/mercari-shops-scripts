@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.13
+// @version 1.10.14
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.12';
+var SCRIPT_VERSION = '1.10.14';
 
 function loadStore() {
 try {
@@ -889,6 +889,7 @@ var PRODUCT_CODES = [
 { kw: ['トーストスティック'], code: 'TSSTX' },
 { kw: ['もこもこ山'], code: 'MKYMX' },
 { kw: ['メロイア'], code: 'MRNBX' },
+{ kw: ['ミニランド'], code: 'MNLDX' },
 { kw: ['追加送料'], code: 'TSORY' },
 { kw: ['フェイラー'], code: 'FLTBX' }
 ];

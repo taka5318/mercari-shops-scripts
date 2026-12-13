@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.12
+// @version      1.8.13
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -26,7 +26,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.8.12';
+  const VERSION = '1.8.13';
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari_shops_shipping.user.js';
   const HOST_ID = 'fc-shops-clickpost';
   const PREFIX = 'fc_clickpost_transfer_';
@@ -2110,6 +2110,7 @@
     { kw: ['トーストスティック'], code: 'TSSTX' },
     { kw: ['もこもこ山'], code: 'MKYMX' },
     { kw: ['メロイア'], code: 'MRNBX' },
+    { kw: ['ミニランド'], code: 'MNLDX' },
     { kw: ['追加送料'], code: 'TSORY' },
     { kw: ['フェイラー'], code: 'FLTBX' }
   ];
