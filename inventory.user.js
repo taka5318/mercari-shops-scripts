@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         棚卸し・在庫管理
 // @namespace    https://taka5318.github.io/inventory-scanner/
-// @version      1.2.0
+// @version      1.3.0
 // @description  JANバーコードを連続スキャンして数量を蓄積する棚卸し・在庫管理。商品名/ASINと購入履歴（購入日・金額）はASINスキャナーと同じGAS経由で自動取得し、在庫はスプレッドシートへ自動で蓄積します（GAS URLは各自設定）。
 // @author       Muse
 // @match        https://taka5318.github.io/inventory-scanner/*
@@ -22,13 +22,14 @@
 (function () {
 'use strict';
 
-var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.2.0';
+var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.0';
 var RAW_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/inventory.user.js';
 var SHEET_GAS_CODE_URL = 'https://github.com/taka5318/mercari-shops-scripts/blob/main/inventory-sheet.gs';
 var KEYS = { items: 'inv.items.v1', cache: 'inv.janCache.v1', gas: 'inv.gasUrl.v1',
   sheetGas: 'inv.sheetGasUrl.v1', sheetLink: 'inv.sheetLink.v1', synced: 'inv.sheetSynced.v1' };
 var MAX_QTY = 999999;
 var MAX_PRICE = 100000000;
+var LIST_PAGE_SIZE = 50;
 var SYNC_BATCH = 200;        // 1回の送信で扱う行数
 var SYNC_DELAY = 2500;       // 連続スキャンをまとめて送るための待ち時間(ms)
 
@@ -82,11 +83,12 @@ function sameLot(a, b) {
     && (a.unitPrice == null ? null : a.unitPrice) === (b.unitPrice == null ? null : b.unitPrice);
 }
 
-// items配列に1件追加。同じJAN+購入日+金額は合算。戻り値 {item, merged}
+// 同じロットに加算する。上限を超えるときは元の数量と入力を残す。
 function addToItems(items, entry) {
   for (var i = 0; i < items.length; i++) {
     if (sameLot(items[i], entry)) {
-      items[i].quantity = Math.min(MAX_QTY, items[i].quantity + entry.quantity);
+      if (items[i].quantity + entry.quantity > MAX_QTY) return { item: items[i], merged: false, overflow: true };
+      items[i].quantity += entry.quantity;
       if (!items[i].name && entry.name) items[i].name = entry.name;
       if (!items[i].asin && entry.asin) items[i].asin = entry.asin;
       items[i].updatedAt = entry.updatedAt;
@@ -104,7 +106,8 @@ function mergeIntoExistingLot(items, item) {
     var other = items[i];
     if (other === item) continue;
     if (sameLot(other, item)) {
-      other.quantity = Math.min(MAX_QTY, other.quantity + item.quantity);
+      if (other.quantity + item.quantity > MAX_QTY) continue;
+      other.quantity += item.quantity;
       if (!other.name && item.name) other.name = item.name;
       if (!other.asin && item.asin) other.asin = item.asin;
       other.updatedAt = new Date().toISOString();
@@ -135,22 +138,26 @@ function itemsToCsv(items) {
 
 // クォート対応の簡易CSVパース → 行配列。閉じていない引用符は例外
 function parseCsv(text) {
-  var rows = [], row = [], field = '', inQuotes = false;
+  var rows = [], row = [], field = '', inQuotes = false, closedQuote = false;
   var s = String(text || '').replace(/^\uFEFF/, '');
   for (var i = 0; i < s.length; i++) {
     var ch = s[i];
     if (inQuotes) {
       if (ch === '"') {
-        if (s[i + 1] === '"') { field += '"'; i++; } else inQuotes = false;
+        if (s[i + 1] === '"') { field += '"'; i++; }
+        else { inQuotes = false; closedQuote = true; }
       } else field += ch;
-    } else if (ch === '"') inQuotes = true;
-    else if (ch === ',') { row.push(field); field = ''; }
+    } else if (ch === '"') {
+      if (field || closedQuote) throw new Error('CSVの引用符の位置が不正です。');
+      inQuotes = true;
+    } else if (ch === ',') { row.push(field); field = ''; closedQuote = false; }
     else if (ch === '\n' || ch === '\r') {
       if (ch === '\r' && s[i + 1] === '\n') i++;
-      row.push(field); field = '';
+      row.push(field); field = ''; closedQuote = false;
       if (row.length > 1 || row[0] !== '') rows.push(row);
       row = [];
-    } else field += ch;
+    } else if (closedQuote) throw new Error('CSVの引用符の後に余分な文字があります。');
+    else field += ch;
   }
   if (inQuotes) throw new Error('CSVの引用符が閉じていません');
   row.push(field);
@@ -174,6 +181,97 @@ function normalizeDateStr(s) {
   if (mo < 1 || mo > 12 || d < 1 || d > 31) return '';
   var p = function (n) { return String(n).padStart(2, '0'); };
   return y + '-' + p(mo) + '-' + p(d);
+}
+
+// 在庫を変更せずにCSV全体を検査する。列名がないCSVには書き出し時の列順を使う。
+function prepareCsvImport(text, defaultDate) {
+  var rows = parseCsv(text);
+  var result = { entries: [], quantity: 0, invalid: 0, errors: [] };
+  if (!rows.length) return result;
+  var aliases = [
+    ['商品名', 'name'], ['ASIN', 'asin'], ['JAN', 'jan', 'JANコード'],
+    ['購入日', 'purchaseDate'], ['金額', 'unitPrice', '仕入値'], ['数量', 'quantity'],
+  ];
+  var header = rows[0].map(function (v) { return v.trim(); });
+  var columns = aliases.map(function (names) {
+    return header.findIndex(function (v) { return names.includes(v); });
+  });
+  var hasHeader = columns.some(function (i) { return i >= 0; });
+  if (!hasHeader) columns = [0, 1, 2, 3, 4, 5];
+  for (var i = hasHeader ? 1 : 0; i < rows.length; i++) {
+    var row = rows[i];
+    var read = function (col) { return (row[columns[col]] || '').trim(); };
+    var name = read(0).replace(/^'([=+\-@])/, '$1');
+    var asin = read(1).toUpperCase();
+    var rawJan = read(2), jan = rawJan ? toCheckedJan(rawJan) : '';
+    var rawDate = read(3), date = rawDate ? normalizeDateStr(rawDate) : defaultDate;
+    var price = parseMoney(read(4));
+    var rawQty = toHalfWidthDigits(read(5)).replace(/,/g, '');
+    var qty = Number(rawQty);
+    var error = '';
+    if (hasHeader && row.length > header.length) error = '見出しより列が多くなっています。';
+    else if (rawJan && !jan) error = 'JANの検算が合いません。';
+    else if (!name && !asin && !jan) error = '商品名・ASIN・JANのいずれかが必要です。';
+    else if (!/^\d+$/.test(rawQty) || qty > MAX_QTY) error = '数量は0〜' + MAX_QTY + 'の整数で指定してください。';
+    else if (price != null && (!Number.isInteger(price) || price < 0 || price > MAX_PRICE)) error = '金額が不正です。';
+    else if (rawDate && (!/^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(rawDate)
+        || !date || new Date(date + 'T00:00:00Z').getUTCDate() !== Number(date.slice(-2)))) error = '購入日が不正です。';
+    if (error) {
+      result.invalid++;
+      if (result.errors.length < 5) result.errors.push((i + 1) + '件目　' + error);
+      continue;
+    }
+    result.entries.push({ name: name, asin: asin, jan: jan, purchaseDate: date, unitPrice: price, quantity: qty });
+    result.quantity += qty;
+  }
+  return result;
+}
+
+function csvLotKey(item) {
+  return JSON.stringify([item.jan || '', item.jan ? '' : (item.name || ''), item.jan ? '' : (item.asin || ''),
+    item.purchaseDate, item.unitPrice == null ? null : item.unitPrice]);
+}
+
+// 保存の成功までは元の配列・行を変更しない。置換では同じロットのIDを引き継ぐ。
+function mergeCsvInventory(current, entries, replace) {
+  var kept = replace ? [] : current.map(function (item) { return Object.assign({}, item); });
+  var front = [], targets = new Map(), originals = new Map();
+  if (replace) {
+    for (var i = current.length - 1; i >= 0; i--) {
+      var oldKey = csvLotKey(current[i]);
+      if (!originals.has(oldKey)) originals.set(oldKey, []);
+      originals.get(oldKey).push(current[i]);
+    }
+  } else {
+    kept.forEach(function (item) {
+      var key = csvLotKey(item);
+      if (item.jan && !targets.has(key)) targets.set(key, item);
+    });
+  }
+  entries.forEach(function (entry) {
+    var key = csvLotKey(entry);
+    var target = entry.jan && targets.get(key);
+    if (target) {
+      if (target.quantity + entry.quantity > MAX_QTY) throw new Error('JAN ' + entry.jan + ' の合算数量が上限 ' + MAX_QTY + ' を超えます。');
+      target.quantity += entry.quantity;
+      if (!target.name) target.name = entry.name;
+      if (!target.asin) target.asin = entry.asin;
+      target.updatedAt = entry.updatedAt;
+      return;
+    }
+    var original = replace && originals.has(key) && originals.get(key).pop();
+    var item = Object.assign({}, entry);
+    if (original) {
+      if (original.name === entry.name && original.asin === entry.asin) {
+        item = Object.assign({}, original, { quantity: entry.quantity, autoHistoryEligible: false, updatedAt: entry.updatedAt });
+      }
+      item.id = original.id;
+      item.priceNote = original.priceNote || '';
+    }
+    front.push(item);
+    if (item.jan) targets.set(key, item);
+  });
+  return front.concat(kept);
 }
 
 function compareVersion(a, b) {
@@ -311,7 +409,7 @@ function takeSyncBatch(diff, limit) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { isValidGtin, normalizeCode, toCheckedJan, toHalfWidthDigits, extractGasUrl,
-    sameLot, addToItems, mergeIntoExistingLot, itemsToCsv, parseCsv, parseMoney,
+    sameLot, addToItems, mergeIntoExistingLot, itemsToCsv, parseCsv, parseMoney, prepareCsvImport, mergeCsvInventory,
     normalizeDateStr, compareVersion, normalizeHistoryCandidates, shouldAutoApplyHistory,
     pickAutoHistoryCandidate, itemToSheetRow, sheetRowKey, diffForSync, takeSyncBatch };
 }
@@ -353,15 +451,15 @@ var state = {
   cache: loadJson(KEYS.cache, {}, function (v) { return v && typeof v === 'object' && !Array.isArray(v); }),
   gasUrl: '',
   search: '',
+  missingPriceOnly: false,
+  listPage: 0,
   editingId: null,
   editDraft: null,
   tokensLeft: null,
-  lookupQueue: [],
-  lookupBusy: false,
-  lookupRunningId: null,
-  historyQueue: [],
-  historyBusy: false,
-  historyRunningId: null,
+  lookupQueue: new Map(),
+  lookupJob: null,
+  historyQueue: new Map(),
+  historyJob: null,
   historyCache: {},   // セッション内キャッシュ: key -> candidates
   idSeq: 0,
   sheetGasUrl: '',    // スプシ連携用GASのURL
@@ -378,10 +476,28 @@ state.items.forEach(function (it) {
   if (it.historyStatus === 'pending') it.historyStatus = 'none';
 });
 
+var cachedSyncDiff = null;
+function inventoryChanged() {
+  cachedSyncDiff = null;
+  scheduleSync();
+}
 function persist() {
   saveJson(KEYS.items, state.items);
+  inventoryChanged();
+}
+function persistCache() {
   saveJson(KEYS.cache, state.cache);
-  scheduleSync();
+}
+function cacheProduct(item) {
+  if (!item.jan) return;
+  var previous = state.cache[item.jan];
+  if (previous && previous.name === item.name && previous.asin === item.asin) return;
+  state.cache[item.jan] = { name: item.name, asin: item.asin };
+  persistCache();
+}
+function persistSynced() {
+  cachedSyncDiff = null;
+  saveJson(KEYS.synced, state.synced);
 }
 function persistGas() { try { GM_setValue(KEYS.gas, state.gasUrl); } catch (e) {} }
 function persistSheet() {
@@ -411,6 +527,7 @@ if (typeof GM_addValueChangeListener === 'function') {
         var items = JSON.parse(newV || '[]');
         if (!Array.isArray(items)) return;
         state.items = items;
+        cachedSyncDiff = null;
         state.idSeq = Math.max(state.idSeq,
           items.reduce(function (m, it) { return Math.max(m, it.id || 0); }, 0));
         render();
@@ -426,7 +543,11 @@ if (typeof GM_addValueChangeListener === 'function') {
       if (!remote) return;
       try {
         var v = JSON.parse(newV || '{}');
-        if (v && typeof v === 'object' && !Array.isArray(v)) { state.synced = v; renderSyncStatus(); }
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          state.synced = v;
+          cachedSyncDiff = null;
+          renderSyncStatus();
+        }
       } catch (e) {}
     });
     GM_addValueChangeListener(KEYS.sheetLink, function (k, oldV, newV, remote) {
@@ -506,6 +627,33 @@ var SHEET_BAD_RESPONSE = 'スプシ連携GASの応答が不正です（デプロ
 
 // ---------- 商品名/ASIN取得 ----------
 
+// 起動時などにキャッシュが一度に当たっても、在庫を保存するのはまとめて1回。
+var lookupSavePending = false;
+function saveLookupChanges() {
+  requestRender();
+  if (lookupSavePending) return;
+  lookupSavePending = true;
+  Promise.resolve().then(function () {
+    lookupSavePending = false;
+    persist();
+  });
+}
+
+// 同じ行はキュー内に1件だけ保持し、手動の再取得指定は通常の追加で消さない。
+function enqueueRow(queue, id, force) {
+  queue.set(id, !!force || queue.get(id) === true);
+}
+
+function nextQueuedRow(queue, canQuery) {
+  for (var entry of queue) {
+    var id = entry[0];
+    queue.delete(id);
+    var item = findItem(id);
+    if (item && canQuery(item)) return { id: id, item: item, force: entry[1] };
+  }
+  return null;
+}
+
 // キャッシュを空欄だけに反映。名前とASINがそろったら true
 function applyCache(item) {
   var c = state.cache[item.jan];
@@ -524,51 +672,57 @@ function applyCache(item) {
 function queueLookup(item, opts) {
   opts = opts || {};
   if (!item.jan) return;
-  if (!opts.force && applyCache(item)) { persist(); render(); return; }
-  if (!state.gasUrl) { item.lookupStatus = (item.name && item.asin) ? 'ok' : 'none'; render(); return; }
+  if (!opts.force && applyCache(item)) { saveLookupChanges(); return; }
+  if (!state.gasUrl) { item.lookupStatus = (item.name && item.asin) ? 'ok' : 'none'; requestRender(); return; }
   if (!opts.force && !opts.retry
-      && (item.lookupStatus === 'pending' || item.lookupStatus === 'candidates'
-        || item.lookupStatus === 'failed')) return;
-  if (state.lookupRunningId === item.id) return;
-  if (state.lookupQueue.some(function (q) { return q.id === item.id; })) return;
+      && (item.lookupStatus === 'candidates' || item.lookupStatus === 'failed')) return;
   item.lookupStatus = 'pending';
-  state.lookupQueue.push({ id: item.id, force: !!opts.force });
-  render();
+  requestRender();
+  if (state.lookupJob && state.lookupJob.id === item.id && state.lookupJob.jan === item.jan) {
+    state.lookupQueue.delete(item.id);
+    return;
+  }
+  enqueueRow(state.lookupQueue, item.id, opts.force);
   pumpQueue();
 }
 
 function pumpQueue() {
-  if (state.lookupBusy) return;
-  var job = state.lookupQueue.shift();
+  if (state.lookupJob) return;
+  var job = nextQueuedRow(state.lookupQueue, function (it) { return !!it.jan; });
   if (!job) return;
-  var item = findItem(job.id);
-  if (!item) { pumpQueue(); return; }
-  state.lookupBusy = true;
-  state.lookupRunningId = job.id;
+  job.jan = job.item.jan;
+  state.lookupJob = job;
   var done = function () {
-    state.lookupBusy = false;
-    state.lookupRunningId = null;
-    persist(); render(); pumpQueue();
+    if (state.lookupJob !== job) return;
+    state.lookupJob = null;
+    var cur = findItem(job.id);
+    if (cur && cur.jan === job.jan) saveLookupChanges();
+    pumpQueue();
   };
-  lookupItem(item, job.force).then(done, done);
+  lookupItem(job).then(done, done);
 }
 
-function lookupItem(item, force) {
-  if (!force && applyCache(item)) return Promise.resolve();
-  var jan = item.jan;
+function lookupItem(job) {
+  var item = job.item;
+  if (!job.force && applyCache(item)) return Promise.resolve();
+  var jan = job.jan;
   var nameAtStart = item.name, asinAtStart = item.asin;
   item.lookupStatus = 'pending';
-  // 取得中にJANが変わった/行が消えたら反映しない。手で直した名前・ASINも上書きしない
-  var stillValid = function () { return findItem(item.id) === item && item.jan === jan; };
+  // 別タブの保存が届くと行オブジェクトが入れ替わる。同じID・JANの現在の行に反映。
+  var currentItem = function () {
+    var cur = findItem(job.id);
+    return state.lookupJob === job && cur && cur.jan === jan ? cur : null;
+  };
   var applyNameAsin = function (name, asin) {
     if (name && item.name === nameAtStart) item.name = name;
     if (asin && item.asin === asinAtStart) item.asin = asin;
-    state.cache[jan] = { name: item.name, asin: item.asin };
+    cacheProduct(item);
   };
   return gasGet({ action: 'keepa', domain: '5', stats: '180', history: '1',
       buybox: '1', rating: '1', code: jan })
     .then(function (body) {
-      if (!stillValid()) return null;
+      item = currentItem();
+      if (!item) return null;
       var data = body.data || {};
       if (typeof data.tokensLeft === 'number') state.tokensLeft = data.tokensLeft;
       var products = (data.products || []).filter(function (p) { return p && p.asin; });
@@ -589,15 +743,12 @@ function lookupItem(item, force) {
       }
       // Keepaに無いJANは商品名検索へ回す
       return gasGet({ action: 'janname', code: jan }).then(function (found) {
-        if (!stillValid()) return;
+        item = currentItem();
+        if (!item) return;
         var name = found.name || found.term || '';
         if (/^\d+$/.test(name)) name = '';   // 検索語としてJAN自体が返った場合は商品名にしない
-        if (found.asin) {
-          applyNameAsin(name, found.asin);
-          item.lookupStatus = 'ok'; item.candidates = [];
-          queueHistory(item, false);
-        } else if (name) {
-          applyNameAsin(name, '');
+        if (found.asin || name) {
+          applyNameAsin(name, found.asin || '');
           item.lookupStatus = 'ok'; item.candidates = [];
           queueHistory(item, false);
         } else {
@@ -606,7 +757,8 @@ function lookupItem(item, force) {
       });
     })
     .catch(function (e) {
-      if (!stillValid()) return;
+      item = currentItem();
+      if (!item) return;
       item.lookupStatus = 'failed';
       toast('取得失敗（JAN ' + jan + '）: ' + e.message);
     });
@@ -618,74 +770,83 @@ function historyKey(item) {
   return [item.jan || '', item.asin || '', item.name || ''].join('|');
 }
 
+function hasHistoryIdentity(item) {
+  return !!(item.jan || item.asin || item.name);
+}
+
 function queueHistory(item, force) {
-  if (!state.gasUrl) return;
-  if (!item.jan && !item.asin && !item.name) return;
+  if (!state.gasUrl || !hasHistoryIdentity(item)) return;
   var key = historyKey(item);
-  if (!force && item.historyKey === key
-      && (item.historyStatus === 'ok' || item.historyStatus === 'pending')) return;
-  if (state.historyRunningId === item.id) return;
-  if (state.historyQueue.some(function (q) { return q.id === item.id; })) return;
-  if (!force && state.historyCache[key]) {
+  if (!force && item.historyKey === key && item.historyStatus === 'ok') return;
+  item.historyStatus = 'pending';
+  requestRender();
+  if (state.historyJob && state.historyJob.id === item.id && state.historyJob.key === key) {
+    state.historyQueue.delete(item.id);
+    return;
+  }
+  if (!force && !state.historyQueue.get(item.id) && state.historyCache[key]) {
+    state.historyQueue.delete(item.id);
     applyHistoryCandidates(item, key, state.historyCache[key]);
     return;
   }
-  item.historyStatus = 'pending';
-  state.historyQueue.push({ id: item.id, key: key, force: !!force });
-  render();
+  enqueueRow(state.historyQueue, item.id, force);
   pumpHistoryQueue();
 }
 
 function pumpHistoryQueue() {
-  if (state.historyBusy) return;
-  var job = state.historyQueue.shift();
+  if (state.historyJob) return;
+  var job = nextQueuedRow(state.historyQueue, hasHistoryIdentity);
   if (!job) return;
-  var item = findItem(job.id);
-  if (!item) { pumpHistoryQueue(); return; }
-  // 待っている間に商品名・ASINが埋まっていたら、今の内容で問い合わせる
-  job.key = historyKey(item);
-  state.historyBusy = true;
-  state.historyRunningId = job.id;
+  // 待っている間に変わった商品情報と、先行する行が取得した履歴を使う。
+  job.key = historyKey(job.item);
+  state.historyJob = job;
   var done = function () {
-    state.historyBusy = false;
-    state.historyRunningId = null;
-    // 取得中に商品名・ASINが埋まって結果が捨てられたら、新しい内容で取り直す
-    // （以前はここで再取得されず「購入履歴を確認中…」のまま止まっていた）
+    if (state.historyJob !== job) return;
+    state.historyJob = null;
     var cur = findItem(job.id);
-    if (cur && cur.historyStatus === 'pending' && historyKey(cur) !== job.key) {
-      cur.historyStatus = 'none';
+    if (cur && historyKey(cur) !== job.key && cur.historyStatus === 'pending') {
       queueHistory(cur, false);
     }
-    persist(); render(); pumpHistoryQueue();
+    pumpHistoryQueue();
   };
-  fetchHistory(item, job).then(done, done);
+  fetchHistory(job).then(done, done);
 }
 
-function fetchHistory(item, job) {
+function fetchHistory(job) {
+  var item = job.item;
+  if (!job.force && state.historyCache[job.key]) {
+    applyHistoryCandidates(item, job.key, state.historyCache[job.key]);
+    return Promise.resolve();
+  }
   var params = {};
   if (item.jan) params.jan = item.jan;
   if (item.asin) params.asin = item.asin;
   if (item.name) params.name = item.name;
-  var stillValid = function () {
-    return findItem(item.id) === item && historyKey(item) === job.key;
+  var currentItem = function () {
+    var cur = findItem(job.id);
+    return state.historyJob === job && cur && historyKey(cur) === job.key ? cur : null;
   };
   // まず新action=history（仕入れ全行＋領収書=Gmail）。未対応GASは echo を返すので
   // その場合は既存の action=sku（仕入れシート、SKU有りのみ）へフォールバック
   return gasGet(Object.assign({ action: 'history' }, params))
     .then(function (body) {
+      if (!currentItem()) return null;
       if (Array.isArray(body.candidates)) return body;
       return gasGet(Object.assign({ action: 'sku' }, params));
     })
     .then(function (body) {
+      item = currentItem();
+      if (!body || !item) return;
       var candidates = normalizeHistoryCandidates(body);
       state.historyCache[job.key] = candidates;
-      if (!stillValid()) return;
       applyHistoryCandidates(item, job.key, candidates);
     })
     .catch(function () {
-      if (!stillValid()) return;
+      item = currentItem();
+      if (!item) return;
       item.historyStatus = 'failed';
       item.historyKey = job.key;
+      saveLookupChanges();
     });
 }
 
@@ -697,7 +858,7 @@ function applyHistoryCandidates(item, key, candidates) {
   if (pick) {
     applyHistoryCandidate(item, pick, true);
   } else {
-    persist(); render();
+    saveLookupChanges();
   }
 }
 
@@ -729,7 +890,8 @@ function applyHistoryCandidate(item, cand, auto) {
   item.autoHistoryEligible = false;
   item.updatedAt = new Date().toISOString();
   var merged = mergeIntoExistingLot(state.items, item);
-  persist(); render();
+  if (auto) saveLookupChanges();
+  else { persist(); render(); }
   toast((auto ? '購入履歴から自動反映しました: ' : '購入履歴を反映しました: ')
     + historyCandidateLabel(cand) + (merged ? '（同一ロットに合算）' : ''));
 }
@@ -780,8 +942,13 @@ function scheduleSync(delay) {
   sync.timer = setTimeout(flushSync, wait);
 }
 
+function currentSyncDiff() {
+  if (!cachedSyncDiff) cachedSyncDiff = diffForSync(state.items, state.synced);
+  return cachedSyncDiff;
+}
+
 function pendingSyncCount() {
-  var d = diffForSync(state.items, state.synced);
+  var d = currentSyncDiff();
   return d.upserts.length + d.deletes.length;
 }
 
@@ -790,7 +957,7 @@ function flushSync() {
   sync.timer = null;
   if (!state.sheetGasUrl) { renderSyncStatus(); return; }
   if (sync.busy) { scheduleSync(); return; }
-  var diff = diffForSync(state.items, state.synced);
+  var diff = currentSyncDiff();
   if (!diff.upserts.length && !diff.deletes.length) { renderSyncStatus(); return; }
   var batch = takeSyncBatch(diff, SYNC_BATCH);
   var urlAtStart = state.sheetGasUrl;
@@ -803,12 +970,13 @@ function flushSync() {
     if (state.sheetGasUrl !== urlAtStart) return;   // 送信中に連携先が変わった
     batch.upserts.forEach(function (u) { state.synced[u.row.id] = u.row; });
     batch.deletes.forEach(function (r) { delete state.synced[r.id]; });
-    saveJson(KEYS.synced, state.synced);
+    persistSynced();
     if (body.sheetUrl) setSheetLink(body.sheetUrl);
     sync.failCount = 0;
     sync.lastError = '';
     sync.lastAt = new Date();
   }).catch(function (e) {
+    if (state.sheetGasUrl !== urlAtStart) return;
     sync.failCount++;
     sync.lastError = (e && e.message) || '送信に失敗しました';
   }).then(function () {
@@ -842,7 +1010,7 @@ function saveSheetGas() {
       if (url !== state.sheetGasUrl) {
         // 連携先が変わったら、新しいスプシへ全件送り直す
         state.synced = {};
-        saveJson(KEYS.synced, state.synced);
+        persistSynced();
         state.sheetLink = '';
       }
       state.sheetGasUrl = url;
@@ -871,7 +1039,7 @@ function clearSheetGas() {
   state.sheetLink = '';
   state.synced = {};
   sync.failCount = 0; sync.lastError = ''; sync.lastAt = null;
-  saveJson(KEYS.synced, state.synced);
+  persistSynced();
   persistSheet();
   renderSyncStatus();
   toast('スプシ連携を解除しました。');
@@ -888,8 +1056,9 @@ function syncNow() {
 function resendAll() {
   if (!state.sheetGasUrl) { toast('先にスプシ連携GASのURLを登録してください。'); return; }
   if (!confirm('この端末の在庫' + state.items.length + '行をスプシへ送り直しますか？')) return;
-  state.synced = {};
-  saveJson(KEYS.synced, state.synced);
+  // ローカルで既に消した行は、スプシ側の削除が完了するまで差分に残す。
+  state.items.forEach(function (it) { delete state.synced[it.id]; });
+  persistSynced();
   sync.failCount = 0;
   flushSync();
 }
@@ -952,7 +1121,13 @@ function buildUi() {
     '.row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}',
     '#scan-jan{font-size:22px;flex:1;min-width:220px}',
     '.totals{font-size:16px;font-weight:bold}',
+    '.list-pager{position:sticky;top:0;background:#fff;padding:8px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}',
+    '.list-pager button:disabled{opacity:.45;cursor:default}',
+    '.price-filter{flex-direction:row;align-items:center;align-self:center;font-size:14px}',
     '.table-wrap{overflow-x:auto}',
+    '.csv-preview{color:#1c1e21;width:min(480px,94vw);max-height:90vh;overflow:auto;overflow-wrap:anywhere;border:1px solid #b9c8dc;border-radius:10px;padding:18px}',
+    '.csv-preview::backdrop{background:rgba(14,28,49,.45)}.csv-preview h2{font-size:17px;margin:0}',
+    '.csv-preview p{margin:10px 0}.csv-preview ul{padding-left:24px}.csv-preview button:disabled{opacity:.45;cursor:default}',
     'table{width:100%;border-collapse:collapse;font-size:14px;min-width:720px}',
     'th,td{border-bottom:1px solid #e3e3e3;padding:8px 6px;text-align:left;vertical-align:top}',
     'th{font-size:12px;color:#555}.mono{font-family:ui-monospace,monospace;font-size:12px}',
@@ -1039,6 +1214,7 @@ function buildUi() {
     var jan = toCheckedJan(els.scanJan.value);
     if (jan) { els.scanJan.value = jan; addScan(); }
   });
+  els.lastScan = h('div', { class: 'hint', role: 'status', hidden: '' });
   var scan = h('section', {},
     h('h2', { text: 'スキャンして追加' }),
     h('div', { class: 'row' },
@@ -1047,6 +1223,7 @@ function buildUi() {
       h('label', {}, '金額（1個）', els.scanPrice),
       h('label', {}, '購入日', els.scanDate),
       h('button', { text: '追加', onclick: addScan })),
+    els.lastScan,
     h('div', { class: 'hint', text: 'バーコードスキャナーで連続スキャンすると数量が蓄積されます。ものが多いときは数量を手打ちして1回スキャンしてください（数量は追加後に1に戻ります）。同じJAN・購入日・金額は合算、違うロットは別行になります。購入日・金額を未指定でスキャンすると、購入履歴（仕入れシート／Gmail領収書）を自動で調べ、仕入れシートの記録があれば購入日・金額を自動で反映します（複数あればスキャン日以前で最新のもの。他の候補にはクリックで差し替え可）。領収書は注文合計のため、クリックした場合のみ反映します。' }));
 
   // 手入力
@@ -1061,7 +1238,33 @@ function buildUi() {
 
   // 一覧
   els.search = h('input', { type: 'search', placeholder: '商品名 / ASIN / JAN で検索', style: 'flex:1;min-width:200px' });
-  els.search.addEventListener('input', function () { state.search = els.search.value.trim(); renderList(); });
+  var searchTimer;
+  function updateFilter() {
+    clearTimeout(searchTimer);
+    state.search = els.search.value.trim();
+    state.missingPriceOnly = els.priceFilter.checked;
+    state.listPage = 0;
+    renderList();
+  }
+  els.search.addEventListener('input', function () {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(updateFilter, 100);
+  });
+  els.priceFilter = h('input', { type: 'checkbox' });
+  els.priceFilter.addEventListener('change', updateFilter);
+  els.clearFilter = h('button', { class: 'sub small', text: '絞り込みを解除', onclick: function () {
+    els.search.value = '';
+    els.priceFilter.checked = false;
+    updateFilter();
+    els.search.focus();
+  } });
+  els.pageSummary = h('span', { role: 'status' });
+  els.prevPage = h('button', { class: 'sub small', text: '前の50件', onclick: function () {
+    state.listPage--; renderList();
+  } });
+  els.nextPage = h('button', { class: 'sub small', text: '次の50件', onclick: function () {
+    state.listPage++; renderList();
+  } });
   els.file = h('input', { type: 'file', accept: '.csv,text/csv', style: 'display:none' });
   els.file.addEventListener('change', importCsv);
   els.totals = h('div', { class: 'totals' });
@@ -1069,10 +1272,13 @@ function buildUi() {
   els.sheetBtnList = h('a', sheetLinkAttrs());
   var list = h('section', {},
     h('h2', { text: '在庫一覧' }),
-    h('div', { class: 'row' }, els.search, els.totals, els.sheetBtnList,
+    h('div', { class: 'row' }, els.search,
+      h('label', { class: 'price-filter' }, els.priceFilter, '金額未入力のみ'),
+      els.clearFilter, els.totals, els.sheetBtnList,
       h('button', { class: 'sub', text: 'CSV書き出し', onclick: exportCsv }),
       h('button', { class: 'sub', text: 'CSV取り込み', onclick: function () { els.file.click(); } }),
       els.file),
+    h('div', { class: 'list-pager' }, els.pageSummary, els.prevPage, els.nextPage),
     h('div', { class: 'table-wrap' },
       h('table', {},
         h('thead', {}, h('tr', {},
@@ -1092,7 +1298,8 @@ function buildUi() {
     setTimeout(function () {
       var a = document.activeElement;
       var tag = a && a.tagName;
-      if (!a || a === document.body || (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA' && tag !== 'BUTTON')) {
+      if (document.querySelector('dialog[open]')) return;
+      if (!a || a === document.body || (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA' && tag !== 'BUTTON' && tag !== 'A')) {
         els.scanJan.focus();
       }
     }, 60);
@@ -1101,7 +1308,7 @@ function buildUi() {
     if (coarsePointer) return;
     if (window.getSelection && String(window.getSelection())) return;
     var t = ev.target;
-    if (t && t.closest && t.closest('input,select,textarea,button,a,label,option')) return;
+    if (t && t.closest && t.closest('input,select,textarea,button,a,label,option,dialog')) return;
     els.scanJan.focus();
   });
 
@@ -1110,11 +1317,12 @@ function buildUi() {
   var burst = { s: '', t: 0, target: null, before: null, beforeIndex: -1 };
   document.addEventListener('keydown', function (ev) {
     if (ev.isComposing || ev.keyCode === 229) return;
-    if (ev.target === els.scanJan) return;
+    if (ev.target === els.scanJan || (ev.target.closest && ev.target.closest('dialog'))) return;
     var now = performance.now();
-    if (now - burst.t > 50) {
+    if (!burst.s || now - burst.t > 50 || burst.target !== ev.target) {
       burst.s = '';
       burst.target = ev.target;
+      burst.beforePage = state.listPage;
       burst.before = (ev.target && 'value' in ev.target) ? ev.target.value : null;
       burst.beforeIndex = (ev.target && typeof ev.target.selectedIndex === 'number')
         ? ev.target.selectedIndex : -1;
@@ -1132,6 +1340,14 @@ function buildUi() {
       if (burst.target && burst.beforeIndex >= 0
           && typeof burst.target.selectedIndex === 'number') {
         burst.target.selectedIndex = burst.beforeIndex;
+      }
+      if (burst.target === els.search) {
+        clearTimeout(searchTimer);
+        state.search = els.search.value.trim();
+        state.listPage = burst.beforePage;
+        renderList();
+      } else {
+        captureEditDraft();
       }
       els.scanJan.value = burst.s;
       burst.s = '';
@@ -1155,15 +1371,28 @@ function buildUi() {
 // 前回取得しきれなかった行（取得中に閉じた等）の商品名・購入履歴を、起動時に自動で取りにいく
 function autoFetchOnStartup() {
   if (!state.gasUrl) return;
-  state.items.forEach(function (it) {
-    if (it.jan && it.lookupStatus === 'none' && (!it.name || !it.asin)) queueLookup(it, {});
+  state.items.slice().forEach(function (it) {
+    if (it.jan && (!it.lookupStatus || it.lookupStatus === 'none') && (!it.name || !it.asin)) queueLookup(it, {});
     if ((it.jan || it.asin || it.name) && (!it.historyStatus || it.historyStatus === 'none')) {
       queueHistory(it, false);
     }
   });
 }
 
+var pendingRender = 0;
+function requestRender() {
+  if (pendingRender) return;
+  pendingRender = requestAnimationFrame(function () {
+    pendingRender = 0;
+    render();
+  });
+}
+
 function render() {
+  if (pendingRender) {
+    cancelAnimationFrame(pendingRender);
+    pendingRender = 0;
+  }
   if (!els.gasStatus) return;
   els.gasStatus.textContent = state.gasUrl
     ? 'GAS設定済み。JANから商品名・ASINと購入履歴を取得できます。'
@@ -1186,52 +1415,100 @@ function statusText(it) {
 // 再描画で編集中・入力中の内容を失わないよう退避/復元する
 function captureEditDraft() {
   if (state.editingId == null || !els.tbody) return;
-  var fields = els.tbody.querySelectorAll('[data-edit-field]');
-  if (!fields.length) return;
+  var editor = els.tbody.querySelector('tr[data-editor]');
+  if (!editor || editor.dataset.editor !== String(state.editingId)) return;
   var values = {};
-  fields.forEach(function (f) { values[f.getAttribute('data-edit-field')] = f.value; });
+  editor.querySelectorAll('[data-edit-field]').forEach(function (f) { values[f.dataset.editField] = f.value; });
   state.editDraft = { id: state.editingId, values: values };
 }
 
+var visibleRows = new Map();
+var updatingRows = false;
 function renderList() {
   if (!els.tbody) return;
   captureEditDraft();
   var active = document.activeElement;
   var preserveKey = active && active.getAttribute ? active.getAttribute('data-preserve') : null;
-  var preserveValue = preserveKey ? active.value : null;
+  var preserveValue = preserveKey && active.value !== active.defaultValue ? active.value : null;
   var preserveStart = preserveKey && typeof active.selectionStart === 'number' ? active.selectionStart : null;
+  var preserveEnd = preserveStart == null ? null : active.selectionEnd;
 
   var q = state.search.toLowerCase();
-  var shown = state.items.filter(function (it) {
-    if (!q) return true;
-    return (it.name || '').toLowerCase().indexOf(q) >= 0
-      || (it.asin || '').toLowerCase().indexOf(q) >= 0
-      || (it.jan || '').indexOf(q) >= 0;
-  });
-  var totalQty = 0, totalAmt = 0;
+  var filtered = !!q || state.missingPriceOnly;
+  var shown = [], totalQty = 0, totalAmt = 0, matchedQty = 0, matchedAmt = 0;
   state.items.forEach(function (it) {
+    var amount = it.unitPrice == null ? 0 : it.unitPrice * it.quantity;
     totalQty += it.quantity;
-    if (it.unitPrice != null) totalAmt += it.unitPrice * it.quantity;
+    totalAmt += amount;
+    if (state.missingPriceOnly && it.unitPrice != null) return;
+    if (q && !(it.name || '').toLowerCase().includes(q)
+        && !(it.asin || '').toLowerCase().includes(q) && !(it.jan || '').includes(q)) return;
+    shown.push(it);
+    matchedQty += it.quantity;
+    matchedAmt += amount;
   });
   els.totals.textContent = '総数量 ' + totalQty.toLocaleString('ja-JP') + ' / 総金額 ' + yen(totalAmt);
-
-  els.tbody.innerHTML = '';
-  if (!shown.length) {
-    els.tbody.appendChild(h('tr', {}, h('td', { colspan: '7', class: 'hint',
-      text: state.items.length ? '検索に一致する行がありません。' : 'まだ在庫がありません。JANをスキャンしてください。' })));
-  } else {
-    shown.forEach(function (it) {
-      els.tbody.appendChild(state.editingId === it.id ? editRow(it) : itemRow(it));
-    });
+  var lastPage = Math.max(0, Math.ceil(shown.length / LIST_PAGE_SIZE) - 1);
+  state.listPage = Math.min(Math.max(0, state.listPage), lastPage);
+  var start = state.listPage * LIST_PAGE_SIZE;
+  var end = Math.min(start + LIST_PAGE_SIZE, shown.length);
+  var summary = (filtered ? '検索結果 ' : '全 ') + shown.length.toLocaleString('ja-JP') + '件';
+  if (lastPage) summary += '（' + (start + 1) + '〜' + end + '件を表示）';
+  if (filtered) {
+    summary += ' / 数量 ' + matchedQty.toLocaleString('ja-JP');
+    if (!state.missingPriceOnly) summary += ' / 金額 ' + yen(matchedAmt);
   }
+  if (els.pageSummary.textContent !== summary) els.pageSummary.textContent = summary;
+  els.clearFilter.hidden = !filtered;
+  els.prevPage.hidden = els.nextPage.hidden = lastPage === 0;
+  els.prevPage.disabled = state.listPage === 0;
+  els.nextPage.disabled = state.listPage === lastPage;
 
-  if (preserveKey) {
+  // 表示中の行だけを保持し、他行の取得完了・数量変更で入力中のDOMを作り直さない。
+  var nextRows = new Map();
+  var pageNodes = [];
+  shown.slice(start, end).forEach(function (it) {
+    var editing = state.editingId === it.id;
+    var row = visibleRows.get(it.id);
+    // 候補配列と反映済み履歴は取得のたびに置き換わるため、参照の比較で足りる。
+    var fields = editing ? [] : [!!state.gasUrl, it.name, it.asin, it.jan, it.purchaseDate,
+      it.unitPrice, it.priceNote, it.lookupStatus, it.candidates, it.historyStatus, it.historyCandidates, it.historyApplied];
+    if (!row || row.item !== it || row.editing !== editing
+        || fields.some(function (value, i) { return value !== row.fields[i]; })) {
+      row = { item: it, fields: fields, editing: editing, quantity: it.quantity,
+        node: editing ? editRow(it) : itemRow(it) };
+    } else if (!editing && row.quantity !== it.quantity) {
+      // 数量確定の直後に押される同じ行のボタンを、クリック途中で取り除かない。
+      var input = row.node.querySelector('.qty input');
+      if (input !== active || input.value === input.defaultValue) input.value = String(it.quantity);
+      input.defaultValue = String(it.quantity);
+      row.node.querySelector('.line-total').textContent = yen(it.unitPrice == null ? null : it.unitPrice * it.quantity);
+      row.quantity = it.quantity;
+    }
+    nextRows.set(it.id, row);
+    pageNodes.push(row.node);
+  });
+  if (!shown.length) {
+    pageNodes.push(h('tr', {}, h('td', { colspan: '7', class: 'hint',
+      text: state.items.length ? '条件に一致する行がありません。' : 'まだ在庫がありません。JANをスキャンしてください。' })));
+  }
+  var wanted = new Set(pageNodes);
+  updatingRows = true;
+  Array.from(els.tbody.children).forEach(function (tr) { if (!wanted.has(tr)) tr.remove(); });
+  pageNodes.forEach(function (tr, index) {
+    var current = els.tbody.children[index] || null;
+    if (current !== tr) els.tbody.insertBefore(tr, current);
+  });
+  visibleRows = nextRows;
+  updatingRows = false;
+
+  if (preserveKey && document.activeElement !== active) {
     var restored = els.tbody.querySelector('[data-preserve="' + preserveKey + '"]');
     if (restored) {
-      restored.value = preserveValue;
-      restored.focus();
+      if (preserveValue != null) restored.value = preserveValue;
+      restored.focus({ preventScroll: true });
       if (preserveStart != null && restored.setSelectionRange) {
-        try { restored.setSelectionRange(preserveStart, preserveStart); } catch (e) {}
+        try { restored.setSelectionRange(preserveStart, preserveEnd); } catch (e) {}
       }
     }
   }
@@ -1289,11 +1566,12 @@ function itemRow(it) {
       sel.appendChild(h('option', { value: String(i), text: (c.title || c.asin) + ' [' + c.asin + ']' }));
     });
     sel.addEventListener('change', function () {
+      if (sel.value === '') return;
       var c = it.candidates[Number(sel.value)];
       if (!c) return;
       it.name = c.title || it.name; it.asin = c.asin;
       it.lookupStatus = 'ok'; it.candidates = [];
-      state.cache[it.jan] = { name: it.name, asin: it.asin };
+      cacheProduct(it);
       persist(); render(); els.scanJan.focus();
       queueHistory(it, false);
     });
@@ -1301,14 +1579,23 @@ function itemRow(it) {
   }
   nameCell.appendChild(historyCell(it));
 
-  var qtyInput = h('input', { type: 'number', value: String(it.quantity), min: '0',
+  var qtyInput = h('input', { type: 'number', value: String(it.quantity), min: '0', max: MAX_QTY, required: '',
     'data-preserve': 'qty-' + it.id });
-  qtyInput.addEventListener('change', function () {
-    if (qtyInput.value === '') { render(); return; }
-    var v = Math.min(MAX_QTY, Math.max(0, Math.floor(Number(qtyInput.value) || 0)));
+  function commitQty() {
+    if (updatingRows || !qtyInput.isConnected) return;
+    var v = qtyInput.valueAsNumber;
+    if (!qtyInput.validity.valid || !Number.isInteger(v)) {
+      qtyInput.value = String(it.quantity);
+      toast('数量は0〜' + MAX_QTY + 'の整数で入力してください。');
+      return;
+    }
+    qtyInput.value = qtyInput.defaultValue = String(v);
+    if (v === it.quantity) return;
     it.quantity = v; it.updatedAt = new Date().toISOString();
     persist(); render();
-  });
+  }
+  qtyInput.addEventListener('change', commitQty);
+  qtyInput.addEventListener('blur', commitQty);
 
   var actions = h('td', {},
     h('button', { class: 'sub small', text: '編集', onclick: function () {
@@ -1318,8 +1605,8 @@ function itemRow(it) {
     h('button', { class: 'danger small', text: '削除', onclick: function () {
       if (!confirm('この行を削除しますか？')) return;
       state.items = state.items.filter(function (x) { return x.id !== it.id; });
-      state.lookupQueue = state.lookupQueue.filter(function (q) { return q.id !== it.id; });
-      state.historyQueue = state.historyQueue.filter(function (q) { return q.id !== it.id; });
+      state.lookupQueue.delete(it.id);
+      state.historyQueue.delete(it.id);
       persist(); render(); els.scanJan.focus();
     } }));
   if (it.jan && it.lookupStatus !== 'pending') {
@@ -1345,12 +1632,14 @@ function itemRow(it) {
       h('button', { class: 'sub small', text: '−', onclick: function () { adjust(it, -1); } }),
       qtyInput,
       h('button', { class: 'sub small', text: '＋', onclick: function () { adjust(it, 1); } }))),
-    h('td', { text: it.unitPrice == null ? '—' : yen(it.unitPrice * it.quantity) }),
+    h('td', { class: 'line-total', text: it.unitPrice == null ? '—' : yen(it.unitPrice * it.quantity) }),
     actions);
 }
 
 function adjust(it, delta) {
-  it.quantity = Math.min(MAX_QTY, Math.max(0, it.quantity + delta));
+  var nextQty = Math.min(MAX_QTY, Math.max(0, it.quantity + delta));
+  if (nextQty === it.quantity) return;
+  it.quantity = nextQty;
   it.updatedAt = new Date().toISOString();
   persist(); render(); els.scanJan.focus();
 }
@@ -1368,14 +1657,14 @@ function editRow(it) {
     date: h('input', { type: 'date', value: val('date', it.purchaseDate || todayStr()),
       'data-edit-field': 'date', 'data-preserve': 'edit-' + it.id + '-date' }),
     price: h('input', { type: 'number', value: val('price', it.unitPrice == null ? '' : String(it.unitPrice)),
-      min: '0', style: 'width:110px', 'data-edit-field': 'price', 'data-preserve': 'edit-' + it.id + '-price' }),
-    qty: h('input', { type: 'number', value: val('qty', String(it.quantity)), min: '0', style: 'width:80px',
+      min: '0', max: MAX_PRICE, style: 'width:110px', 'data-edit-field': 'price', 'data-preserve': 'edit-' + it.id + '-price' }),
+    qty: h('input', { type: 'number', value: val('qty', String(it.quantity)), min: '0', max: MAX_QTY, required: '', style: 'width:80px',
       'data-edit-field': 'qty', 'data-preserve': 'edit-' + it.id + '-qty' }),
   };
   Object.keys(f).forEach(function (k) {
     f[k].addEventListener('input', captureEditDraft);
   });
-  return h('tr', {},
+  return h('tr', { 'data-editor': String(it.id) },
     h('td', {}, f.name),
     h('td', {}, f.asin, h('br'), f.jan),
     h('td', {}, f.date),
@@ -1387,19 +1676,23 @@ function editRow(it) {
         var janRaw = f.jan.value.trim();
         var jan = janRaw ? toCheckedJan(janRaw) : '';
         if (janRaw && !jan) { toast('JANの検算が合いません。保存しませんでした。'); return; }
-        var price = f.price.value === '' ? null : parseMoney(f.price.value);
-        if (price != null && (isNaN(price) || price < 0 || price > MAX_PRICE)) {
-          toast('金額が不正です。保存しませんでした。'); return;
+        var price = f.price.value === '' ? null : f.price.valueAsNumber;
+        if (!f.price.validity.valid || (price != null && !Number.isInteger(price))) {
+          toast('金額は0〜' + MAX_PRICE + 'の整数で入力してください。'); f.price.focus(); return;
+        }
+        var qty = f.qty.valueAsNumber;
+        if (!f.qty.validity.valid || !Number.isInteger(qty)) {
+          toast('数量は0〜' + MAX_QTY + 'の整数で入力してください。'); f.qty.focus(); return;
         }
         var janChanged = jan !== it.jan;
         var dateChanged = (f.date.value || todayStr()) !== it.purchaseDate;
-        var priceChanged = (price == null ? null : Math.floor(price)) !== it.unitPrice;
+        var priceChanged = price !== it.unitPrice;
         it.name = f.name.value.trim();
         it.asin = f.asin.value.trim().toUpperCase();
         it.jan = jan;
         it.purchaseDate = f.date.value || todayStr();
-        it.unitPrice = price == null ? null : Math.floor(price);
-        it.quantity = Math.min(MAX_QTY, Math.max(0, Math.floor(Number(f.qty.value) || 0)));
+        it.unitPrice = price;
+        it.quantity = qty;
         if (dateChanged || priceChanged) {
           it.autoHistoryEligible = false;
           it.historyApplied = null;
@@ -1414,7 +1707,7 @@ function editRow(it) {
         } else if (it.name || it.asin) {
           it.lookupStatus = 'ok';
         }
-        if (it.jan && it.name) state.cache[it.jan] = { name: it.name, asin: it.asin };
+        if (it.name) cacheProduct(it);
         it.updatedAt = new Date().toISOString();
         state.editingId = null;
         state.editDraft = null;
@@ -1423,7 +1716,7 @@ function editRow(it) {
         if (merged) toast('同一ロットの行に合算しました。');
         var target = merged || it;
         if (target.jan && (!target.name || !target.asin)) queueLookup(target, {});
-        if (janChanged) queueHistory(target, false);
+        if (historyKey(target) !== target.historyKey) queueHistory(target, false);
       } }),
       ' ',
       h('button', { class: 'sub small', text: '取消', onclick: function () {
@@ -1451,11 +1744,13 @@ function scanParams() {
   if (els.scanQty.validity && els.scanQty.validity.badInput) {
     toast('数量の入力が不正です。'); return null;
   }
-  var qty = Math.floor(Number(els.scanQty.value) || 1);
-  var price = els.scanPrice.value === '' ? null : Math.floor(Number(els.scanPrice.value));
-  if (qty < 1 || qty > MAX_QTY) { toast('数量は1〜' + MAX_QTY + 'で入力してください。'); return null; }
-  if (price != null && (isNaN(price) || price < 0 || price > MAX_PRICE)) {
-    toast('金額が不正です。'); return null;
+  var qty = els.scanQty.value === '' ? 1 : Number(els.scanQty.value);
+  var price = els.scanPrice.value === '' ? null : Number(els.scanPrice.value);
+  if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) {
+    toast('数量は1〜' + MAX_QTY + 'の整数で入力してください。'); return null;
+  }
+  if (price != null && (!Number.isInteger(price) || price < 0 || price > MAX_PRICE)) {
+    toast('金額は0〜' + MAX_PRICE + '円の整数で入力してください。'); return null;
   }
   return {
     quantity: qty,
@@ -1491,8 +1786,12 @@ function addScan() {
   if (!p) return;
   var entry = newEntry({ jan: jan }, p);
   var result = addToItems(state.items, entry);
+  if (result.overflow) { toast('このロットの数量が上限 ' + MAX_QTY + ' 個を超えるため追加できません。'); return; }
   els.scanJan.value = '';
   els.scanQty.value = '1';   // 大量数量のまま次の商品をスキャンする事故防止
+  els.lastScan.textContent = '直前のスキャン　' + (result.item.name ? result.item.name + ' / ' : '') + jan
+    + '　今回 +' + p.quantity + '個（読み取り時のロット計 ' + result.item.quantity + '個）';
+  els.lastScan.hidden = false;
   persist(); render(); els.scanJan.focus();
   toast((result.merged ? '合算しました' : '追加しました') + '（JAN ' + jan + ' / 数量 ' + result.item.quantity + '）');
   if (result.item.lookupStatus === 'none') queueLookup(result.item, {});
@@ -1511,8 +1810,9 @@ function addManual() {
   var entry = newEntry({ jan: jan, name: name, asin: asin,
     lookupStatus: (name && asin) ? 'ok' : 'none' }, p);
   var result = jan ? addToItems(state.items, entry) : { item: entry, merged: false };
+  if (result.overflow) { toast('このロットの数量が上限 ' + MAX_QTY + ' 個を超えるため追加できません。'); return; }
   if (!jan) state.items.unshift(entry);
-  if (jan && name && asin) state.cache[jan] = { name: name, asin: asin };
+  if (name && asin) cacheProduct(entry);
   els.mName.value = ''; els.mAsin.value = ''; els.mJan.value = '';
   els.scanQty.value = '1';
   persist(); render(); els.scanJan.focus();
@@ -1523,24 +1823,39 @@ function addManual() {
 function saveGas() {
   var url = extractGasUrl(els.gasInput.value);
   if (!url) { toast('GAS URLとして読み取れませんでした。'); return; }
+  if (url !== state.gasUrl) {
+    resetGasJobs(true);
+    persist();
+  }
   state.gasUrl = url;
   els.gasInput.value = '';
   persistGas(); render();
   toast('GAS URLを保存しました。');
   fetchAllMissing(true);
-  state.items.forEach(function (it) {
+  state.items.slice().forEach(function (it) {
     if (it.historyStatus !== 'ok') queueHistory(it, false);
+  });
+}
+
+function resetGasJobs(refreshHistory) {
+  state.lookupQueue.clear();
+  state.historyQueue.clear();
+  state.lookupJob = null;
+  state.historyJob = null;
+  state.historyCache = {};
+  state.items.forEach(function (it) {
+    if (it.lookupStatus === 'pending') it.lookupStatus = 'none';
+    if (refreshHistory) {
+      it.historyStatus = 'none';
+      it.historyKey = '';
+      it.historyCandidates = [];
+    } else if (it.historyStatus === 'pending') it.historyStatus = 'none';
   });
 }
 
 function clearGas() {
   state.gasUrl = '';
-  state.lookupQueue = [];
-  state.historyQueue = [];
-  state.items.forEach(function (it) {
-    if (it.lookupStatus === 'pending') it.lookupStatus = 'none';
-    if (it.historyStatus === 'pending') it.historyStatus = 'none';
-  });
+  resetGasJobs(false);
   persistGas(); persist(); render();
   toast('GAS URLを削除しました。');
 }
@@ -1565,78 +1880,109 @@ function exportCsv() {
   els.scanJan.focus();
 }
 
+var csvReadSequence = 0;
 function importCsv() {
   var file = els.file.files && els.file.files[0];
   els.file.value = '';
   if (!file) return;
+  var sequence = ++csvReadSequence;
   file.arrayBuffer().then(function (buf) {
-    var text = new TextDecoder('utf-8').decode(buf);
-    if (text.indexOf('\uFFFD') >= 0) {
-      // Excel保存のShift_JIS CSVを救済
-      try { text = new TextDecoder('shift_jis').decode(buf); } catch (e) {}
-    }
-    var rows = parseCsv(text);
-    if (!rows.length) { toast('CSVが空です。'); return; }
-    var head = rows[0].map(function (s) { return s.trim(); });
-    var col = function (names) {
-      for (var i = 0; i < names.length; i++) {
-        var idx = head.indexOf(names[i]);
-        if (idx >= 0) return idx;
-      }
-      return -1;
-    };
-    var ci = { name: col(['商品名', 'name']), asin: col(['ASIN', 'asin']),
-      jan: col(['JAN', 'jan', 'JANコード']), date: col(['購入日', 'purchaseDate']),
-      price: col(['金額', 'unitPrice', '仕入値']), qty: col(['数量', 'quantity']) };
-    var hasHead = ci.name >= 0 || ci.jan >= 0 || ci.asin >= 0;
-    // 書き出したCSVの再取り込みで数量が倍にならないよう、置き換え/追加を選ばせる
-    var replace = confirm('CSVを取り込みます。\nOK: 現在の在庫と置き換える（数量はCSV通り）\n'
-      + 'キャンセル: 現在の在庫に追加する（同一ロットは合算）');
-    try { GM_setValue(KEYS.items + '.backup', JSON.stringify(state.items)); } catch (e) {}
-    if (replace) state.items = [];
-    var added = 0, skipped = 0;
-    rows.slice(hasHead ? 1 : 0).forEach(function (r) {
-      var get = function (idx, fallbackIdx) {
-        // ヘッダーがあるCSVでは、無い列を固定位置で誤読しない
-        var i = hasHead ? idx : fallbackIdx;
-        return i >= 0 && r[i] != null ? String(r[i]).trim() : '';
-      };
-      var name = get(ci.name, 0).replace(/^'([=+\-@])/, '$1');
-      var janRaw = get(ci.jan, 2);
-      var jan = janRaw ? toCheckedJan(janRaw) : '';
-      var price = parseMoney(get(ci.price, 4));
-      var qtyRaw = get(ci.qty, 5);
-      var qty = qtyRaw === '' ? 0 : Number(toHalfWidthDigits(qtyRaw).replace(/,/g, ''));
-      if (isNaN(price) || isNaN(qty) || qty < 0 || qty > MAX_QTY
-          || (price != null && (price < 0 || price > MAX_PRICE))) {
-        skipped++;
+    if (sequence !== csvReadSequence) return;
+    var text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+    catch (e) { text = new TextDecoder('shift_jis', { fatal: true }).decode(buf); }
+    showCsvPreview(file.name, prepareCsvImport(text, todayStr()));
+  }).catch(function (e) {
+    if (sequence === csvReadSequence) toast('CSVを読み取れませんでした。' + e.message);
+  });
+}
+
+function showCsvPreview(filename, preview) {
+  var count = preview.entries.length;
+  var reviewedItems = state.items;
+  var error = h('p', { role: 'alert', class: 'hint sync-error' });
+  var dialog = h('dialog', { class: 'csv-preview', 'aria-labelledby': 'csv-preview-title' },
+    h('h2', { id: 'csv-preview-title', text: 'CSV取り込みの確認' }),
+    h('p', { text: filename }),
+    h('p', { text: '取り込み可能 ' + count + '行（合計 ' + preview.quantity.toLocaleString('ja-JP') + '個）／ エラー ' + preview.invalid + '行' }));
+  if (preview.errors.length) {
+    var errors = h('ul', {});
+    preview.errors.forEach(function (reason) { errors.appendChild(h('li', { text: reason })); });
+    dialog.appendChild(errors);
+    dialog.appendChild(h('p', { text: count
+      ? '有効な行だけ追加できます。置き換える場合はエラーを修正してください。'
+      : 'CSVのエラーを修正してから再度取り込んでください。' }));
+  } else if (count) {
+    var samples = h('ul', { 'aria-label': '先頭3件のプレビュー' });
+    preview.entries.slice(0, 3).forEach(function (row) {
+      samples.appendChild(h('li', { text: (row.name || row.asin || row.jan) + '　' + row.quantity + '個' }));
+    });
+    dialog.appendChild(samples);
+  } else {
+    dialog.appendChild(h('p', { text: '取り込めるデータ行がありません。' }));
+  }
+  if (count) dialog.appendChild(h('p', { class: 'hint',
+    text: '「追加する」は同じロットの数量を合算します。「在庫を置き換える」はCSVにない在庫を削除します。' }));
+  var add = h('button', { text: preview.invalid ? '有効な行だけ追加する' : '追加する', onclick: function () { apply(false); } });
+  var replace = h('button', { class: 'danger', text: '在庫を置き換える', onclick: function () { apply(true); } });
+  add.disabled = !count;
+  replace.disabled = !count || !!preview.invalid;
+  var cancel = h('button', { class: 'sub', autofocus: '', text: 'キャンセル', onclick: function () { dialog.close(); } });
+  dialog.appendChild(error);
+  dialog.appendChild(h('div', { class: 'row' }, cancel, add, replace));
+  dialog.addEventListener('close', function () { dialog.remove(); });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+
+  function apply(replaceInventory) {
+    try {
+      if (replaceInventory && reviewedItems !== state.items) {
+        reviewedItems = state.items;
+        error.textContent = '確認中に在庫が更新されました。現在 ' + reviewedItems.length
+          + '行あります。この在庫を置き換える場合はもう一度押してください。';
         return;
       }
-      var entry = newEntry({
-        name: name,
-        asin: get(ci.asin, 1).toUpperCase(),
-        jan: jan,
-        lookupStatus: (name && get(ci.asin, 1)) ? 'ok' : 'none',
-        autoHistoryEligible: false,
-      }, {
-        quantity: Math.floor(qty),
-        unitPrice: price == null ? null : Math.floor(price),
-        purchaseDate: normalizeDateStr(get(ci.date, 3)) || todayStr(),
-      });
-      if (!entry.name && !entry.asin && !entry.jan) { skipped++; return; }
-      if (entry.jan) {
-        addToItems(state.items, entry);
-        if (entry.name && entry.asin) state.cache[entry.jan] = { name: entry.name, asin: entry.asin };
-      } else state.items.unshift(entry);
-      added++;
-    });
-    persist(); render(); els.scanJan.focus();
-    toast('CSVから' + added + '行を取り込みました'
-      + (skipped ? '（不正な' + skipped + '行をスキップ）' : '')
-      + (replace ? '（置き換え）' : '（追加）') + '。');
-  }).catch(function (e) {
-    toast('CSVを読み取れませんでした: ' + (e && e.message ? e.message : ''));
+      commitCsvImport(preview, replaceInventory);
+      dialog.close();
+      els.scanJan.focus();
+      toast('CSVの' + count + '行を' + (replaceInventory ? '在庫に反映しました。' : '追加しました。'));
+    } catch (e) {
+      error.textContent = e.message;
+    }
+  }
+}
+
+function commitCsvImport(preview, replace) {
+  if (!preview.entries.length || (replace && preview.invalid)) throw new Error('取り込み内容を確認してください。');
+  var entries = preview.entries.map(function (row) {
+    return newEntry({ name: row.name, asin: row.asin, jan: row.jan,
+      lookupStatus: (row.name && row.asin) ? 'ok' : 'none', autoHistoryEligible: false }, row);
   });
+  var next = mergeCsvInventory(state.items, entries, replace);
+  if (!saveJson(KEYS.items + '.backup', state.items) || !saveJson(KEYS.items, next)) {
+    throw new Error('保存できませんでした。ブラウザの空き容量を確認してください。');
+  }
+  // 追加後も処理中の商品情報・履歴取得が同じ行を参照できるようにする。
+  var currentById = new Map(state.items.map(function (item) { return [item.id, item]; }));
+  state.items = next.map(function (item) {
+    var current = currentById.get(item.id);
+    return current ? Object.assign(current, item) : item;
+  });
+  if (replace) {
+    state.editingId = null;
+    state.editDraft = null;
+  }
+  var cacheChanged = false;
+  entries.forEach(function (row) {
+    if (!row.jan || !row.name || !row.asin) return;
+    var saved = state.cache[row.jan];
+    if (saved && saved.name === row.name && saved.asin === row.asin) return;
+    state.cache[row.jan] = { name: row.name, asin: row.asin };
+    cacheChanged = true;
+  });
+  if (cacheChanged) persistCache();
+  inventoryChanged();
+  render();
 }
 
 function checkUpdate() {
