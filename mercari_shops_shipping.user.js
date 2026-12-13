@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.7
+// @version      1.8.8
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -26,7 +26,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.8.7';
+  const VERSION = '1.8.8';
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari_shops_shipping.user.js';
   const HOST_ID = 'fc-shops-clickpost';
   const PREFIX = 'fc_clickpost_transfer_';
@@ -1901,6 +1901,25 @@
     }
     return null;
   }
+  // 番地が欄の文字数を超えるとき、「12-4-6」の最後の区切り以降を「号」へ分ける（番地は5文字まで）。
+  // 分けても収まらなければnull（手入力に回す）。
+  function splitBanchi(banchi, limit, goLimit) {
+    if ([...banchi].length <= limit) return { banchi, go: '' };
+    const m = String(banchi).match(new RegExp('^(.+?)' + CHOME_DASH + '(\\d+)$'));
+    if (!m) return null;
+    if ([...m[1]].length > limit || [...m[2]].length > goLimit) return null;
+    return { banchi: m[1], go: m[2] };
+  }
+  // 「号」欄を探す（sp-sendは番地・号・建物名の3欄。欄名が分からないため見出し「号」の直後の入力欄で探す）
+  function goField() {
+    for (const node of document.querySelectorAll('label, p, div, span, th, td, dt, h1, h2, h3, h4')) {
+      if (node.children.length || node.textContent.trim() !== '号') continue;
+      const scope = node.closest('div, li, tr, dl') || node.parentElement;
+      const field = scope?.querySelector('input:not([type="hidden"])');
+      if (field) return field;
+    }
+    return null;
+  }
   function yamatoForm(sp) {
     if (sp) {
       const q = name => document.querySelector('#form_viwb3040ActionBean_' + name);
@@ -2919,10 +2938,13 @@
         const prefill = f.prefilled && rest.chome ? f.banchi.value.trim() : '';
         const banchi = prefill + rest.banchi;
         const limit = field => Number(field.getAttribute('maxlength')) || 999;
-        if ([...banchi].length > limit(f.banchi) || [...rest.building].length > limit(f.building)) throw new Error('番地または建物名がヤマトの文字数を超えます。番地以降を手入力してください。');
-        setField(f.banchi, banchi);
+        const go = goField();
+        const split = splitBanchi(banchi, go ? Math.min(limit(f.banchi), 5) : limit(f.banchi), go ? limit(go) : 0);
+        if (!split || (split.go && !go) || [...rest.building].length > limit(f.building)) throw new Error('番地または建物名がヤマトの文字数を超えます。番地以降を手入力してください。');
+        setField(f.banchi, split.banchi);
+        if (go) setField(go, split.go);
         setField(f.building, rest.building);
-        if (f.banchi.value !== banchi || f.building.value !== rest.building) throw new Error('番地・建物名が画面側で変更されました。元の住所と照合してください。');
+        if (f.banchi.value !== split.banchi || (go && go.value !== split.go) || f.building.value !== rest.building) throw new Error('番地・建物名が画面側で変更されました。元の住所と照合してください。');
         ui.report(`お届け先${phoneSet ? '（電話番号を含む）' : ''}を入力しました。元の注文の住所と照合してから「決定する」（スマホは「次へ」）を押してください。申込・支払いは行っていません。`
           + (sp ? `\n${addressBookOff ? 'アドレス帳には登録しない設定にしました。' : ''}「次へ」のあと、ご依頼主の「自宅」は自動で選んで進みます。` : ''));
       } catch (error) {
@@ -3025,10 +3047,13 @@
       const prefill = rest.chome ? f.banchi.value.trim() : '';
       const banchi = prefill + rest.banchi;
       const limit = field => Number(field.getAttribute('maxlength')) || 999;
-      if ([...banchi].length > limit(f.banchi) || [...rest.building].length > limit(f.building)) throw new Error('番地または建物名がヤマトの文字数を超えます。番地以降を手入力してください。');
-      setField(f.banchi, banchi);
+      const go = goField();
+      const split = splitBanchi(banchi, go ? Math.min(limit(f.banchi), 5) : limit(f.banchi), go ? limit(go) : 0);
+      if (!split || (split.go && !go) || [...rest.building].length > limit(f.building)) throw new Error('番地または建物名がヤマトの文字数を超えます。番地以降を手入力してください。');
+      setField(f.banchi, split.banchi);
+      if (go) setField(go, split.go);
       setField(f.building, rest.building);
-      if (f.banchi.value !== banchi || f.building.value !== rest.building) throw new Error('番地・建物名が画面側で変更されました。元の住所と照合してください。');
+      if (f.banchi.value !== split.banchi || (go && go.value !== split.go) || f.building.value !== rest.building) throw new Error('番地・建物名が画面側で変更されました。元の住所と照合してください。');
       ui.report(['お届け先を入力しました。元の注文の住所と照合し、発送予定日などを確認して「登録」を押してください。',
         '登録後、送り状をカラー印刷（A4普通紙2枚）して、営業所・コンビニ・取扱店へ持ち込みます。登録・印刷は行っていません。', ...notes].join('\n'));
     } catch (error) {
