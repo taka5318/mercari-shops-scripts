@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.9
+// @version      1.8.10
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -26,7 +26,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.8.9';
+  const VERSION = '1.8.10';
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari_shops_shipping.user.js';
   const HOST_ID = 'fc-shops-clickpost';
   const PREFIX = 'fc_clickpost_transfer_';
@@ -1995,8 +1995,23 @@
     if (!at) return;
     const stop = () => { sessionStorage.removeItem(SP_AFTER); sessionStorage.removeItem(SP_AFTER_HOME); };
     const expired = () => !(Date.now() >= at && Date.now() - at < TTL);
-    // 「自宅」を押して画面が切り替わったあと（押した印がある）は、この画面では何もしない
-    if (expired() || sessionStorage.getItem(SP_AFTER_HOME)) { stop(); return; }
+    if (expired()) { stop(); return; }
+    // 「自宅を選択」のタイルを押して画面が切り替わったあとは、ご依頼主の画面の「次へ」を1回だけ押す
+    if (sessionStorage.getItem(SP_AFTER_HOME)) {
+      const timer2 = setInterval(() => {
+        if (expired()) { stop(); clearInterval(timer2); return; }
+        if (document.querySelector('#form_viwb3040ActionBean_zipCode')) return; // お届け先の画面では押さない
+        const text = document.body?.innerText || '';
+        if (!/依頼主|送り主|差出人|送る人|発送元|送り元/.test(text)) return;
+        if (/お支払い|申込|決定する/.test(text) && !/ご依頼主/.test(text)) return;
+        const nexts = clickablesByText(value => /^次へ(?:進む)?$/.test(value))
+          .filter(node => !node.disabled && !node.classList.contains('disabled') && node.getAttribute('aria-disabled') !== 'true');
+        if (nexts.length !== 1) return;
+        stop(); clearInterval(timer2);
+        nexts[0].click(); // ご依頼主の画面の「次へ」（申込・支払いではない）
+      }, 700);
+      return;
+    }
     let ui = null;
     let homeAt = 0;
     let unsureAt = 0;
