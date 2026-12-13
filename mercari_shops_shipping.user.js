@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.8
+// @version      1.8.9
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -26,7 +26,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.8.8';
+  const VERSION = '1.8.9';
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari_shops_shipping.user.js';
   const HOST_ID = 'fc-shops-clickpost';
   const PREFIX = 'fc_clickpost_transfer_';
@@ -39,7 +39,7 @@
   const SP_AFTER = 'fc_yamato_sp_after'; // スマホ版でお届け先を入れた時刻。このあとご依頼主の「自宅」を選んで「次へ」へ進む（社長の明示依頼 2026-12-05）
   const SP_AFTER_HOME = 'fc_yamato_sp_after_home'; // 「自宅」を押した印（次の画面で押し直さない）
   // ご依頼主の「自宅」の選択肢（「自宅」「ご自宅 …」「会員情報（自宅）」）。「自宅に集荷」「自宅以外」などは含めない
-  const SP_HOME_RE = /(?:^|[(（])(?:ご)?自宅(?:$|[\s)）(（:：])/;
+  const SP_HOME_RE = /(?:^|[(（])(?:ご)?自宅(?:を選択)?(?:$|[\s)）(（:：])/;
   const SP_HARAI = 'fc_yamato_sp_harai'; // スマホ版で「発払い」を自動で選んだ転送（1転送1回。選び直したら押し直さない）
   const SP_NEXT = 'fc_yamato_sp_next'; // スマホ版の荷物設定で自動の「次へ」を押した転送（1転送1回。戻ったときに押し直さない）
   // ヤマト個人向け：PCは「Webで集荷申し込み」、スマホは「宅急便をスマホで送る」（PC・タブレット不可の公式仕様）。
@@ -2011,7 +2011,15 @@
       if (!homeAt) {
         const text = document.body?.innerText || '';
         if (!/依頼主|送り主|差出人|送る人|発送元|送り元/.test(text)) return;
-        const homes = clickablesByText(value => SP_HOME_RE.test(value));
+        let homes = clickablesByText(value => SP_HOME_RE.test(value));
+        if (homes.length !== 1) {
+          // 「自宅を選択」のタイル（div等で押せる形）も探す。いちばん内側の1つだけ
+          const tiles = [...document.querySelectorAll('a, button, li, label, div, [role="button"]')]
+            .filter(node => !node.closest('#' + HOST_ID) && shownNode(node)
+              && candidateText(node.innerText || '').startsWith('自宅を選択'));
+          const inner = tiles.filter(node => !tiles.some(other => other !== node && node.contains(other)));
+          if (inner.length === 1) homes = inner;
+        }
         if (homes.length !== 1) {
           // 「自宅」の文字はあるのに選択肢を1つに決められないときだけ知らせる（ほかの画面では黙って待つ）
           if (!hinted && /自宅/.test(text)) {
