@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.12
+// @version 1.10.13
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -873,6 +873,7 @@ var PRODUCT_CODES = [
 { kw: ['プレーン', 'スフレ'], size: 'M', code: 'PLSLM' },
 { kw: ['プレーン', 'スフレ'], size: 'S', code: 'PLSLS' },
 { kw: ['チョコ', 'スフレ'], code: 'CHSLX' },
+{ kw: ['いちごショートケーキ', 'スライス'], code: 'ISCSL' },
 { kw: ['いちごショートケーキ'], code: 'ISCKH' },
 { kw: ['スイート・ハート'], code: 'CKSHX' },
 { kw: ['バニラ・スワール'], code: 'CKVSX' },
@@ -884,6 +885,7 @@ var PRODUCT_CODES = [
 { kw: ['抹茶アイス'], size: 'S', code: 'PMAIS' },
 { kw: ['抹茶アイス'], size: 'M', code: 'PMAIM' },
 { kw: ['抹茶アイス'], size: 'L', code: 'PMAIL' },
+{ kw: ['特濃牛乳アイス'], size: 'S', code: 'TNGIS' },
 { kw: ['トーストスティック'], code: 'TSSTX' },
 { kw: ['もこもこ山'], code: 'MKYMX' },
 { kw: ['メロイア'], code: 'MRNBX' },
