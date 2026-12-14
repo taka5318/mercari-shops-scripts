@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>棚卸し・在庫管理 画面シナリオテスト</title>
+<style>
+body{font-family:sans-serif;margin:16px}
+li{margin:2px 0}.pass{color:#1b5e20}.fail{color:#b00020;font-weight:bold}
+.detail{color:#555;font-size:12px;white-space:pre-wrap}
+/* 画面外のiframeは描画（requestAnimationFrame）が止まるので、実行中の1つだけを画面内に固定する */
+#frames iframe{position:fixed;top:8px;right:8px;width:900px;height:420px;border:2px solid #1f3a5f;background:#fff}
+</style>
+</head>
+<body>
+<h1>棚卸し・在庫管理 画面シナリオテスト</h1>
+<p>inventory-harness.html（偽のGAS・偽のTampermonkey）を1シナリオずつ開いて、画面の動きを確かめます。
+外部には何も送りません。ローカルのWebサーバー経由で開いてください（file:// では動きません）。</p>
+<p id="summary">実行中…</p>
+<ol id="results"></ol>
+<div id="frames"></div>
+<script>
+'use strict';
+const JAN_A = '4901234567894';
+const JAN_B = '4987654321094';
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// 条件が満たされるまで待つ（最大 timeout ms）。満たされたら true
+async function waitFor(cond, timeout) {
+  const end = Date.now() + (timeout || 2000);
+  while (Date.now() < end) {
+    if (cond()) return true;
+    await wait(20);
+  }
+  return !!cond();
+}
+
+function openHarness(name, hash) {
+  return new Promise((resolve) => {
+    const frames = document.getElementById('frames');
+    frames.innerHTML = '';   // 前のシナリオのiframeは消す（1つずつ実行する）
+    const f = document.createElement('iframe');
+    f.src = 'inventory-harness.html?s=' + encodeURIComponent(name) + '&t=' + Date.now() + (hash ? '#' + hash : '');
+    f.onload = () => resolve(f.contentWindow);
+    frames.appendChild(f);
+  });
+}
+
+// バーコードスキャナーの入力を再現する。keydown → 既定動作で文字が入る → input、を間を空けずに
+// 繰り返して Enter（合成イベントでは文字が入らないので、既定動作の分は自分で入れる）
+function scanInto(w, el, code) {
+  el.focus();
+  for (const ch of code) {
+    const ok = el.dispatchEvent(new w.KeyboardEvent('keydown', { key: ch, bubbles: true, cancelable: true }));
+    if (ok) {
+      el.value += ch;
+      el.dispatchEvent(new w.Event('input', { bubbles: true }));
+    }
+  }
+  el.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+}
+function setField(w, el, value) {
+  el.value = value;
+  el.dispatchEvent(new w.Event('input', { bubbles: true }));
+}
+function rowButton(w, text, rowIndex) {
+  const tr = w.document.querySelectorAll('tbody tr')[rowIndex || 0];
+  return tr && Array.from(tr.querySelectorAll('button')).find((b) => b.textContent === text);
+}
+function editField(w, key) { return w.document.querySelector('[data-edit-field="' + key + '"]'); }
+function dialogButton(dialog, text) {
+  return Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent.includes(text));
+}
+function toastText(w) { const t = w.document.getElementById('toast'); return t ? t.textContent : ''; }
+function cache(H) { return JSON.parse(H.store['inv.janCache.v1'] || '{}'); }
+function calls(H, action) { return H.calls.filter((c) => c.params.action === action); }
+function importCsvText(w, text) {
+  const input = w.document.querySelector('input[type=file]');
+  const dt = new w.DataTransfer();
+  dt.items.add(new w.File([text], 'test.csv', { type: 'text/csv' }));
+  input.files = dt.files;
+  input.dispatchEvent(new w.Event('change'));
+}
+const J = (v) => JSON.stringify(v);
+
+const scenarios = [
+  {
+    name: '名前の取得が先に終わっても、購入履歴が「確認中」で止まらない',
+    hash: 'keepaDelay=50&historyDelay=50',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(700);
+      const it = H.items()[0];
+      const hist = calls(H, 'history');
+      return [
+        ['履歴の状態が ok', it.historyStatus === 'ok', it.historyStatus],
+        ['「購入履歴を確認中…」が残っていない', !H.rows().join().includes('購入履歴を確認中'), H.rows().join(' / ')],
+        ['仕入れ候補1件が自動反映された', it.purchaseDate === '2026-11-01' && it.unitPrice === 500, J([it.purchaseDate, it.unitPrice])],
+        ['最後の履歴照会には商品名・ASINが付く', hist.length >= 1 && !!hist[hist.length - 1].params.name
+          && !!hist[hist.length - 1].params.asin, J(hist.map((c) => c.params))],
+      ];
+    },
+  },
+  {
+    name: 'Keepaが遅くても同じ結果になる',
+    hash: 'keepaDelay=400&historyDelay=50',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(900);
+      const it = H.items()[0];
+      return [
+        ['履歴の状態が ok', it.historyStatus === 'ok', it.historyStatus],
+        ['自動反映された', it.purchaseDate === '2026-11-01' && it.unitPrice === 500, J([it.purchaseDate, it.unitPrice])],
+      ];
+    },
+  },
+  {
+    name: 'Keepaには商品名・ASINだけを頼む（1件1トークン）',
+    hash: '',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(400);
+      const p = calls(H, 'keepa')[0].params;
+      return [
+        ['buybox・rating・stats を付けない', !('buybox' in p) && !('rating' in p) && !('stats' in p), J(p)],
+        ['価格履歴を頼まない（history=0）', p.history === '0', J(p)],
+      ];
+    },
+  },
+  {
+    name: '同じ商品の2回目のスキャンも自動反映され、行が分かれない',
+    hash: 'keepaDelay=300&historyDelay=50',
+    run: async (w, H) => {
+      H.config.receipts = [{ source: 'receipt', date: '2026-11-01', price: 1500, totalPrice: 1500,
+        name: 'テスト商品 他2点', mall: 'テストモール', orderNo: 'R-1', row: 3 }];
+      H.scan(JAN_A);
+      await wait(800);
+      H.scan(JAN_A);
+      await wait(500);
+      const items = H.items();
+      return [
+        ['1行にまとまる', items.length === 1, J(items.map((i) => [i.purchaseDate, i.unitPrice, i.quantity]))],
+        ['数量2・2026-11-01・¥500', items[0].quantity === 2 && items[0].purchaseDate === '2026-11-01' && items[0].unitPrice === 500,
+          J(items.map((i) => [i.purchaseDate, i.unitPrice, i.quantity]))],
+      ];
+    },
+  },
+  {
+    name: 'セット出品の仕入れは 仕入値÷販売入数 を1個の金額にする',
+    hash: '',
+    run: async (w, H) => {
+      H.config.history[JAN_A] = [{ source: 'shiire', date: '2026-11-01', price: 1000, sellQty: 2, buyQty: 6,
+        jan: JAN_A, name: 'テスト商品 2個セット', row: 5 }];
+      H.scan(JAN_A);
+      await wait(600);
+      const it = H.items()[0];
+      return [
+        ['金額（1個）は¥500', it.unitPrice === 500, J([it.unitPrice, it.priceNote])],
+        ['換算したことを表示する', /÷販売入数2/.test(it.priceNote || ''), it.priceNote],
+      ];
+    },
+  },
+  {
+    name: '手入力・編集中のJAN欄でのスキャンは横取りしない（検索欄・数量欄は在庫に追加）',
+    hash: '',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(500);
+      // 検索欄にフォーカスが残ったままのスキャンは、v1.3.0 の設計どおり在庫に追加し、検索語は元に戻す
+      const search = w.document.querySelector('input[type=search]');
+      scanInto(w, search, JAN_A);
+      await wait(300);
+      const afterSearch = { qty: H.items()[0].quantity, box: search.value, shown: H.rows().length };
+      const mJan = w.document.querySelector('input[placeholder="JAN（任意）"]');
+      scanInto(w, mJan, JAN_B);
+      await wait(100);
+      const afterMJan = { items: H.items().length, qty: H.items()[0].quantity, box: mJan.value };
+      mJan.value = '';
+      // 数量欄など、JAN用でない欄にフォーカスがあるときはスキャンとして追加する
+      const scanQty = w.document.querySelectorAll('input[type=number]')[0];
+      scanInto(w, scanQty, JAN_B);
+      await wait(500);
+      const afterQty = { items: H.items().length, box: scanQty.value };
+      // 編集中のJAN欄でスキャンすると、その欄にJANが入る
+      rowButton(w, '編集', 1).click();
+      await wait(50);
+      const janField = editField(w, 'jan');
+      janField.value = '';
+      scanInto(w, janField, '4987654321100');
+      await wait(100);
+      return [
+        ['検索欄: 在庫に追加し、検索語は空のまま', afterSearch.qty === 2 && afterSearch.box === '' && afterSearch.shown === 1, J(afterSearch)],
+        ['手入力のJAN欄: 在庫は増えず、欄にJANが入る', afterMJan.items === 1 && afterMJan.qty === 2 && afterMJan.box === JAN_B, J(afterMJan)],
+        ['数量欄でのスキャンは追加され、数量欄は元に戻る', afterQty.items === 2 && afterQty.box === '1', J(afterQty)],
+        ['編集中のJAN欄: 在庫は増えず、欄にJANが入る', H.items().length === 2 && editField(w, 'jan').value === '4987654321100',
+          J([H.items().length, editField(w, 'jan').value])],
+      ];
+    },
+  },
+  {
+    name: '数量欄の入力中に描き直されても、入力した数量を保存する',
+    hash: '',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(500);
+      let q = w.document.querySelector('tbody input[type=number]');
+      q.focus();
+      setField(w, q, '12');
+      H.remoteSet('inv.items.v1', H.store['inv.items.v1']);   // 別タブの保存で描き直しが起きたことにする
+      await wait(50);
+      q = w.document.querySelector('tbody input[type=number]');
+      const shown = q.value;
+      q.dispatchEvent(new w.FocusEvent('blur'));
+      await wait(50);
+      return [
+        ['描き直し後も欄には12', shown === '12', shown],
+        ['離れたら12が保存される', H.items()[0].quantity === 12, J(H.items()[0].quantity)],
+      ];
+    },
+  },
+  {
+    name: '手入力した商品名は自動取得で上書きしない（空欄だけ埋める）',
+    hash: '',
+    run: async (w, H) => {
+      setField(w, w.document.querySelector('input[placeholder="商品名"]'), '手入力の名前');
+      setField(w, w.document.querySelector('input[placeholder="JAN（任意）"]'), JAN_A);
+      Array.from(w.document.querySelectorAll('button')).find((b) => b.textContent === '手入力で追加').click();
+      await wait(600);
+      const it = H.items()[0];
+      return [
+        ['商品名はそのまま', it.name === '手入力の名前', it.name],
+        ['ASINは埋まる', it.asin === 'B0HARNESS1', it.asin],
+      ];
+    },
+  },
+  {
+    name: '編集中に届いた履歴の反映を、保存で消さない',
+    hash: 'keepaDelay=50&historyDelay=600',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(200);
+      rowButton(w, '編集').click();
+      setField(w, editField(w, 'qty'), '5');
+      // 編集中に履歴が自動反映される（JANだけの照会→商品名・ASIN付きの照会、の順に600msずつ）
+      await wait(1600);
+      const dateShown = editField(w, 'date').value;
+      rowButton(w, '保存').click();
+      await wait(50);
+      const it = H.items()[0];
+      return [
+        ['編集欄の購入日も反映後の日付に追従する', dateShown === '2026-11-01', dateShown],
+        ['保存後: 数量5・2026-11-01・¥500・反映済み', it.quantity === 5 && it.purchaseDate === '2026-11-01'
+          && it.unitPrice === 500 && !!it.historyApplied, J([it.quantity, it.purchaseDate, it.unitPrice, !!it.historyApplied])],
+      ];
+    },
+  },
+  {
+    name: '編集中に別の行の「編集」を押しても、その行の値で編集が始まる',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      H.scan(JAN_B);
+      await wait(50);
+      // 上の行（JAN_B）を編集中に名前を書き換え、保存せずに下の行（JAN_A）の「編集」を押す
+      rowButton(w, '編集', 0).click();
+      setField(w, editField(w, 'name'), '書きかけの名前');
+      rowButton(w, '編集', 1).click();
+      await wait(20);
+      const shown = { name: editField(w, 'name').value, jan: editField(w, 'jan').value };
+      setField(w, editField(w, 'qty'), '7');
+      rowButton(w, '保存', 1).click();
+      await wait(20);
+      const items = H.items();
+      return [
+        ['下の行の値が出る', shown.name === '' && shown.jan === JAN_A, J(shown)],
+        ['保存は下の行の数量だけ', items[1].jan === JAN_A && items[1].quantity === 7 && items[1].name === ''
+          && items[0].jan === JAN_B && items[0].quantity === 1 && items[0].name === '',
+          J(items.map((i) => [i.jan, i.name, i.quantity]))],
+      ];
+    },
+  },
+  {
+    name: 'JANだけ直した保存で、前の商品名・ASINを新しいJANのキャッシュにしない',
+    hash: '',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(500);
+      rowButton(w, '編集').click();
+      setField(w, editField(w, 'jan'), JAN_B);
+      rowButton(w, '保存').click();
+      await wait(100);
+      const c = cache(H);
+      return [
+        ['新しいJANのキャッシュは無い', !c[JAN_B], J(c[JAN_B])],
+        ['再取得を案内する', toastText(w).includes('再取得'), toastText(w)],
+        ['行のJANは新しいJAN', H.items()[0].jan === JAN_B, H.items()[0].jan],
+      ];
+    },
+  },
+  {
+    name: '名前だけの行のJANを直しても、変更前の商品名を新しいJANのキャッシュにしない',
+    hash: '',
+    run: async (w, H) => {
+      H.config.keepa[JAN_A] = [];
+      H.config.janname[JAN_A] = { name: '前のJANの商品' };
+      H.scan(JAN_A);
+      await wait(500);
+      rowButton(w, '編集').click();
+      setField(w, editField(w, 'jan'), JAN_B);
+      rowButton(w, '保存').click();
+      const note = toastText(w);
+      await wait(500);
+      const c = cache(H)[JAN_B] || {};
+      const it = H.items()[0];
+      return [
+        ['新しいJANのキャッシュは照会結果', c.name === 'テスト商品 ' + JAN_B && c.asin === 'B0HARNESS1', J(c)],
+        ['行の商品名は残し、空のASINだけ埋める', it.name === '前のJANの商品' && it.asin === 'B0HARNESS1', J([it.name, it.asin])],
+        ['変更前の商品名を残したと案内する', note.includes('変更前の商品名') && note.includes('再取得'), note],
+      ];
+    },
+  },
+  {
+    name: '名前だけ見つかるJANは、別ロットでもKeepaを引き直さない',
+    hash: '',
+    run: async (w, H) => {
+      H.config.keepa[JAN_A] = [];
+      H.config.janname[JAN_A] = { name: '名前だけの商品' };
+      H.config.history[JAN_A] = [];
+      H.scan(JAN_A);
+      await wait(500);
+      setField(w, w.document.querySelectorAll('input[type=number]')[1], '100');   // 金額を変えて別ロットにする
+      H.scan(JAN_A);
+      await wait(500);
+      return [
+        ['2行（別ロット）', H.items().length === 2, J(H.items().length)],
+        ['両方に商品名', H.items().every((i) => i.name === '名前だけの商品'), J(H.items().map((i) => i.name))],
+        ['Keepa・JAN名検索は1回ずつ', calls(H, 'keepa').length === 1 && calls(H, 'janname').length === 1,
+          J([calls(H, 'keepa').length, calls(H, 'janname').length])],
+      ];
+    },
+  },
+  {
+    name: '取得中にJANを直したら、新しいJANで取り直す',
+    hash: 'keepaDelay=500',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(100);
+      rowButton(w, '編集').click();
+      setField(w, editField(w, 'jan'), JAN_B);
+      rowButton(w, '保存').click();
+      await wait(1500);
+      const it = H.items()[0];
+      return [
+        ['新しいJANで取得した', it.jan === JAN_B && it.name === 'テスト商品 ' + JAN_B && it.lookupStatus === 'ok',
+          J([it.jan, it.name, it.lookupStatus])],
+        ['Keepaに新しいJANも照会した', calls(H, 'keepa').some((c) => c.params.code === JAN_B), J(calls(H, 'keepa').map((c) => c.params.code))],
+      ];
+    },
+  },
+  {
+    name: '別タブの保存で行が置き換わっても、取得結果を捨てない',
+    hash: 'keepaDelay=300',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(100);
+      H.remoteSet('inv.items.v1', H.store['inv.items.v1']);
+      await wait(900);
+      const it = H.items()[0];
+      return [
+        ['取得中のまま止まらない', it.lookupStatus === 'ok' && !!it.name, J([it.lookupStatus, it.name])],
+        ['履歴も ok', it.historyStatus === 'ok', it.historyStatus],
+      ];
+    },
+  },
+  {
+    name: 'CSV取り込みは確認画面の「キャンセル」でやめられる',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(100);
+      importCsvText(w, '商品名,ASIN,JAN,購入日,金額,数量\r\nA,,' + JAN_A + ',' + H.items()[0].purchaseDate + ',,3\r\n');
+      await wait(300);
+      const dialog = w.document.querySelector('dialog.csv-preview');
+      const shown = !!(dialog && dialog.open);
+      if (dialog) dialogButton(dialog, 'キャンセル').click();
+      const closed = !!dialog && !dialog.open;
+      const removed = await waitFor(() => !w.document.querySelector('dialog.csv-preview'), 3000);
+      return [
+        ['確認画面が出る', shown, J(shown)],
+        ['在庫は変わらない', H.items().length === 1 && H.items()[0].quantity === 1, J(H.items().map((i) => i.quantity))],
+        ['確認画面が閉じる', closed && removed, J([closed, removed])],
+      ];
+    },
+  },
+  {
+    name: 'JANが指数表記のCSVは、理由を表示して取り込めないようにする',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      importCsvText(w, '商品名,ASIN,JAN,購入日,金額,数量\r\nA,,4.90123E+12,2026/12/1,500,3\r\n');
+      await wait(300);
+      const dialog = w.document.querySelector('dialog.csv-preview');
+      const text = dialog ? dialog.textContent : '';
+      const add = dialog && dialogButton(dialog, '追加する');
+      const replace = dialog && dialogButton(dialog, '在庫を置き換える');
+      const disabled = !!(add && add.disabled && replace && replace.disabled);
+      if (dialog) dialogButton(dialog, 'キャンセル').click();
+      await wait(100);
+      return [
+        ['指数表記だと表示する', text.includes('指数表記'), text],
+        ['追加・置き換えは押せない', disabled, J([add && add.disabled, replace && replace.disabled])],
+        ['何も取り込まない', H.items().length === 0, J(H.items().length)],
+      ];
+    },
+  },
+  {
+    name: 'CSV取り込み（置き換え）はCSVの数量になる',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(100);
+      importCsvText(w, '商品名,ASIN,JAN,購入日,金額,数量\r\nA,B0A,' + JAN_A + ',2026/12/1,"¥1,200",3\r\n');
+      await wait(300);
+      const dialog = w.document.querySelector('dialog.csv-preview');
+      if (dialog) dialogButton(dialog, '在庫を置き換える').click();
+      await wait(100);
+      const it = H.items()[0];
+      return [
+        ['1行・数量3・2026-12-01・¥1,200', H.items().length === 1 && it.quantity === 3 && it.purchaseDate === '2026-12-01'
+          && it.unitPrice === 1200, J(H.items())],
+      ];
+    },
+  },
+  {
+    name: 'IMEオンで検算の合わないコードを読んだら、警告して全選択する',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      const el = w.document.getElementById('scan-jan');
+      el.value = '４９０１２３４５６７８９５';
+      el.dispatchEvent(new w.CompositionEvent('compositionend', { data: el.value }));
+      await wait(50);
+      return [
+        ['警告を表示', toastText(w).includes('検算が合いません'), toastText(w)],
+        ['全選択して次のスキャンで置き換わる', el.selectionStart === 0 && el.selectionEnd === el.value.length,
+          J([el.selectionStart, el.selectionEnd, el.value.length])],
+        ['追加しない', H.items().length === 0, J(H.items().length)],
+      ];
+    },
+  },
+  {
+    name: '数量0でのスキャンは1にせず警告する',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      w.document.querySelectorAll('input[type=number]')[0].value = '0';
+      H.scan(JAN_A);
+      await wait(50);
+      return [
+        ['追加しない', H.items().length === 0, J(H.items().length)],
+        ['警告を表示', toastText(w).includes('数量は1〜'), toastText(w)],
+      ];
+    },
+  },
+  {
+    name: '旧版のデータ: 2026/12/1 形式の購入日をそろえ、編集で今日に変えない',
+    hash: 'gas=0&seed=' + encodeURIComponent(JSON.stringify([
+      { id: 2, jan: JAN_A, name: '旧データ', asin: 'B0OLD', purchaseDate: '2026/12/1', unitPrice: 300, quantity: 2,
+        lookupStatus: 'ok', historyStatus: 'none', candidates: [], historyCandidates: [] },
+      { id: 1, jan: '1234567890123', name: '検算違いのJAN', asin: '', purchaseDate: '2026-11-30', unitPrice: null, quantity: 1,
+        lookupStatus: 'none', historyStatus: 'none', candidates: [], historyCandidates: [] },
+    ])),
+    run: async (w, H) => {
+      rowButton(w, '編集', 0).click();
+      setField(w, editField(w, 'qty'), '3');
+      rowButton(w, '保存', 0).click();
+      await wait(50);
+      rowButton(w, '編集', 1).click();
+      setField(w, editField(w, 'qty'), '4');
+      rowButton(w, '保存', 1).click();
+      await wait(50);
+      const items = H.items();
+      return [
+        ['購入日は 2026-12-01 のまま・数量3', items[0].purchaseDate === '2026-12-01' && items[0].quantity === 3,
+          J([items[0].purchaseDate, items[0].quantity])],
+        ['検算の合わないJANの行も数量だけ直せる', items[1].quantity === 4 && items[1].jan === '1234567890123',
+          J([items[1].quantity, items[1].jan])],
+      ];
+    },
+  },
+];
+
+(async () => {
+  const ol = document.getElementById('results');
+  let pass = 0, fail = 0;
+  for (const s of scenarios) {
+    const w = await openHarness(s.name, s.hash);
+    await wait(50);
+    let checks;
+    try {
+      checks = await s.run(w, w.__harness);
+    } catch (e) {
+      checks = [['例外が出た', false, String((e && e.stack) || e)]];
+    }
+    for (const [label, ok, detail] of checks) {
+      ok ? pass++ : fail++;
+      const li = document.createElement('li');
+      li.className = ok ? 'pass' : 'fail';
+      li.textContent = (ok ? '成功: ' : '失敗: ') + s.name + ' — ' + label;
+      if (!ok) {
+        const d = document.createElement('div');
+        d.className = 'detail';
+        d.textContent = String(detail);
+        li.appendChild(d);
+      }
+      ol.appendChild(li);
+    }
+  }
+  document.getElementById('summary').textContent = (fail ? '失敗あり: ' : 'すべて成功: ') + pass + '件成功 / ' + fail + '件失敗';
+  document.title = (fail ? '失敗 ' : '成功 ') + pass + '/' + (pass + fail);
+  window.__scenarioResult = { pass, fail, done: true };
+})();
+</script>
+</body>
+</html>

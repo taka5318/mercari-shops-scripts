@@ -23,7 +23,7 @@ function fixture() {
   };
   // Isolate the real queues and deferred GM callbacks from UI construction.
   const entry = 'buildUi();';
-  const hooks = 'globalThis.app = { state, queueLookup, queueHistory, clearGas };';
+  const hooks = 'globalThis.app = { state, queueLookup, queueHistory, clearGas, fetchAllMissing };';
   assert.equal(source.split(entry).length, 2);
   vm.runInNewContext(source.replace(entry, hooks), context);
   const app = context.app;
@@ -145,4 +145,99 @@ test('bulk JAN cache hits write inventory once and do not rewrite the cache', as
   assert.equal(pending('keepa').length, 0);
   assert.deepEqual(writes.map(write => write.key), ['inv.items.v1']);
   assert.equal(app.state.items[99].lookupStatus, 'ok');
+});
+
+test('Keepa asks only for the title and ASIN (no buybox, rating, stats or price history)', async () => {
+  const { app, add, pending, reply } = fixture();
+  app.queueLookup(add(1, '4900000000009'));
+  const params = new URL(pending('keepa')[0].url).searchParams;
+  assert.deepEqual([...params.keys()].sort(), ['action', 'code', 'domain', 'history']);
+  assert.equal(params.get('history'), '0');
+  reply(pending('keepa')[0], { data: { products: [{ asin: 'BOOK', title: 'Book' }] } });
+  await settle();
+});
+
+test('automatic lookups only fill empty fields; a manual refresh replaces them', async () => {
+  const { app, add, pending, reply } = fixture();
+  const row = add(1, '4900000000009');
+  row.name = 'Typed by hand';
+  app.queueLookup(row);
+  reply(pending('keepa')[0], { data: { products: [{ asin: 'BOOK', title: 'Keepa title' }] } });
+  await settle();
+  assert.equal(row.name, 'Typed by hand');
+  assert.equal(row.asin, 'BOOK');
+  // The cache keeps what the lookup found: a kept name may be typed or left over from another JAN.
+  assert.equal(app.state.cache[row.jan].name, 'Keepa title');
+  assert.equal(app.state.cache[row.jan].asin, 'BOOK');
+  app.queueLookup(row, { force: true });
+  reply(pending('keepa')[1], { data: { products: [{ asin: 'BOOK', title: 'Keepa title' }] } });
+  await settle();
+  assert.equal(row.name, 'Keepa title');
+});
+
+test('a lookup without a title keeps the cached name of the same ASIN', async () => {
+  const { app, add, pending, reply } = fixture();
+  app.state.cache['4900000000009'] = { name: 'Book', asin: 'BOOK' };
+  const row = add(1, '4900000000009');
+  row.name = 'Book';
+  row.asin = 'BOOK';
+  app.queueLookup(row, { force: true });
+  reply(pending('keepa')[0], { data: { products: [{ asin: 'BOOK', title: '' }] } });
+  await settle();
+  assert.equal(row.name, 'Book');
+  assert.deepEqual(app.state.cache['4900000000009'], { name: 'Book', asin: 'BOOK' });
+  reply(pending('history')[0], { candidates: [] });
+  await settle();
+});
+
+test('name-only, multiple-candidate and not-found JANs are not queried again for new lots', async () => {
+  const { app, add, pending, reply } = fixture();
+  const nameOnly = add(1, '4900000000009');
+  const many = add(2, '4900000000016');
+  const missing = add(3, '4900000000023');
+  app.queueLookup(nameOnly);
+  app.queueLookup(many);
+  app.queueLookup(missing);
+  reply(pending('keepa')[0], { data: { products: [] } });
+  await settle();
+  reply(pending('janname')[0], { name: 'Name only' });
+  await settle();
+  reply(pending('keepa')[1], { data: { products: [{ asin: 'A1', title: 'One' }, { asin: 'A2', title: 'Two' }] } });
+  await settle();
+  reply(pending('keepa')[2], { data: { products: [] } });
+  await settle();
+  reply(pending('janname')[1], {});
+  await settle();
+  assert.equal(nameOnly.lookupStatus, 'ok');
+  assert.equal(many.lookupStatus, 'candidates');
+  assert.equal(missing.lookupStatus, 'failed');
+
+  const lots = [add(4, nameOnly.jan), add(5, many.jan), add(6, missing.jan)];
+  lots.forEach(row => app.queueLookup(row));
+  await settle();
+  assert.equal(pending('keepa').length, 3);
+  assert.deepEqual(lots.map(row => [row.name, row.lookupStatus]),
+    [['Name only', 'ok'], ['', 'candidates'], ['', 'failed']]);
+  assert.equal(lots[1].candidates.length, 2);
+
+  // The button asks again; an expired not-found result is asked again too.
+  app.state.cache[missing.jan].at -= 2 * 24 * 3600 * 1000;
+  app.queueLookup(add(7, missing.jan));
+  assert.equal(pending('keepa').length, 4);
+  app.fetchAllMissing(false);
+  assert.equal(app.state.cache[nameOnly.jan], undefined);
+  assert.equal(app.state.cache[missing.jan], undefined);
+  assert.deepEqual([...app.state.lookupQueue.keys()], [1, 3, 4, 6]);
+});
+
+test('a confirmed name and ASIN stay cached when a later lookup finds nothing', async () => {
+  const { app, add, pending, reply } = fixture();
+  app.state.cache['4900000000009'] = { name: 'Book', asin: 'BOOK' };
+  const row = add(1, '4900000000009');
+  app.queueLookup(row, { force: true });
+  reply(pending('keepa')[0], { data: { products: [] } });
+  await settle();
+  reply(pending('janname')[0], {});
+  await settle();
+  assert.deepEqual(app.state.cache['4900000000009'], { name: 'Book', asin: 'BOOK' });
 });

@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>棚卸し・在庫管理 テスト用ハーネス</title>
+</head>
+<body>
+<p>inventory.user.js を Tampermonkey なしで動かすテスト用ページです。GAS との通信はすべて偽物で、外部には何も送りません。</p>
+<script>
+// Tampermonkey の GM_* を偽物で用意する。GAS の応答と待ち時間は window.__harness.config で変えられる。
+//   URL の # で初期値を指定できる: #keepaDelay=100&historyDelay=600&gas=0&seed=...
+//   画面の動きをまとめて確かめるときは inventory-scenarios.html を開く。
+(function () {
+  var params = new URLSearchParams(location.hash.slice(1));
+  var store = {};
+  var listeners = {};
+  var h = window.__harness = {
+    calls: [],
+    store: store,
+    config: {
+      keepaDelay: Number(params.get('keepaDelay') || 50),
+      jannameDelay: Number(params.get('jannameDelay') || 50),
+      historyDelay: Number(params.get('historyDelay') || 50),
+      keepa: {},     // JAN -> products 配列（[] なら Keepa に無い JAN）
+      janname: {},   // JAN -> { name, asin }
+      history: {},   // JAN -> candidates 配列
+      receipts: [],  // 商品名つきの照会のときだけ足す領収書(Gmail)候補（実際のGASと同じ）
+      fail: {},      // action -> true なら ok:false を返す
+    },
+    // 別タブが保存したことにする
+    remoteSet: function (key, value) {
+      var old = store[key];
+      store[key] = value;
+      (listeners[key] || []).forEach(function (fn) { fn(key, old, value, true); });
+    },
+    scan: function (code) {
+      var el = document.getElementById('scan-jan');
+      el.value = code;
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    },
+    items: function () { return JSON.parse(store['inv.items.v1'] || '[]'); },
+    rows: function () {
+      return Array.prototype.map.call(document.querySelectorAll('tbody tr'), function (tr) {
+        return tr.innerText.replace(/\s+/g, ' ').trim();
+      });
+    },
+    wait: function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); },
+  };
+  if (params.get('gas') !== '0') store['inv.gasUrl.v1'] = 'https://script.google.com/macros/s/HARNESS/exec';
+  // 保存済みデータから始める（旧版のデータの読み込み確認用）: #seed=<encodeURIComponent(JSON配列)>
+  if (params.get('seed')) store['inv.items.v1'] = params.get('seed');
+
+  // 画面が隠れている・他のウィンドウの下にあると、ブラウザは requestAnimationFrame を止めたり
+  // 間引いたりする。テストの描画タイミングがウィンドウの状態に左右されないよう、タイマーで代用する
+  window.requestAnimationFrame = function (cb) { return setTimeout(function () { cb(performance.now()); }, 16); };
+  window.cancelAnimationFrame = function (id) { clearTimeout(id); };
+
+  window.GM_getValue = function (k, d) {
+    return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : d;
+  };
+  window.GM_setValue = function (k, v) {
+    var old = store[k];
+    store[k] = v;
+    (listeners[k] || []).forEach(function (fn) { fn(k, old, v, false); });
+  };
+  window.GM_addValueChangeListener = function (k, fn) {
+    (listeners[k] = listeners[k] || []).push(fn);
+    return 1;
+  };
+  window.GM_xmlhttpRequest = function (opts) {
+    var u = new URL(opts.url);
+    var p = {};
+    u.searchParams.forEach(function (v, k) { p[k] = v; });
+    h.calls.push({ host: u.host, params: p });
+    var c = h.config, body, delay = 30;
+    if (u.host === 'raw.githubusercontent.com') {
+      setTimeout(function () { opts.onload({ status: 200, responseText: '// @version 0.0.1\n' }); }, 10);
+      return;
+    }
+    if (c.fail[p.action]) {
+      body = { ok: false, error: 'ハーネスで失敗させました' };
+    } else if (p.action === 'keepa') {
+      delay = c.keepaDelay;
+      var products = c.keepa[p.code] || [{ asin: 'B0HARNESS1', title: 'テスト商品 ' + p.code }];
+      body = { ok: true, data: { products: products, tokensLeft: 999 } };
+    } else if (p.action === 'janname') {
+      delay = c.jannameDelay;
+      body = Object.assign({ ok: true }, c.janname[p.code] || { name: '' });
+    } else if (p.action === 'history') {
+      delay = c.historyDelay;
+      var cands = c.history[p.jan] || [{ source: 'shiire', date: '2026-11-01', price: 500, buyQty: 1,
+        name: 'テスト商品', jan: p.jan || '', mall: 'テストモール', row: 10 }];
+      if (p.name && c.receipts.length) cands = cands.concat(c.receipts);
+      body = { ok: true, candidates: cands };
+    } else if (p.action === 'sku') {
+      body = { ok: true, matches: [] };
+    } else {
+      body = { ok: true, status: 'ready', echo: p };
+    }
+    setTimeout(function () { opts.onload({ status: 200, responseText: JSON.stringify(body) }); }, delay);
+  };
+})();
+</script>
+<script>
+// ブラウザのキャッシュで古い本体を読まないよう、毎回URLを変えて読み込む
+document.write('<script src="../inventory.user.js?t=' + Date.now() + '"><\/script>');
+</script>
+</body>
+</html>
