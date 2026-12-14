@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.26
+// @version      1.8.27
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2387,14 +2387,6 @@
     note.textContent = '印刷は「実際のサイズ（100%）」「余白なし」で。最初は普通紙で位置と裏表を確認してください。';
     note.style.cssText = 'font-size:12px;color:#555;margin-bottom:12px;';
     box.appendChild(note);
-    const persistEdits = () => saveBatchCache(rows.map(r => ({
-      ...r.info,
-      code: r.code.value.trim().toUpperCase(),
-      qty: Math.max(1, parseInt(r.qty.value, 10) || 1),
-      nick: r.nick.value.trim(),
-      checked: r.check.checked
-    })), s.pos);
-    rows.forEach(r => [r.check, r.code, r.qty, r.nick].forEach(el => { el.addEventListener('change', persistEdits); el.addEventListener('input', persistEdits); }));
     const btns = document.createElement('div');
     btns.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
     const cancel = document.createElement('button');
@@ -2406,7 +2398,6 @@
     print.style.cssText = 'padding:9px 18px;border:none;border-radius:7px;background:#176743;color:#fff;font-weight:bold;cursor:pointer;';
     if (!info.qr) { print.disabled = true; print.style.background = '#999'; }
     print.addEventListener('click', () => {
-      persistEdits();
       info.code = codeInput.value.trim().toUpperCase();
       info.nick = nickInput.value.trim();
       info.qty = Math.max(1, parseInt(qtyInput.value, 10) || 1);
