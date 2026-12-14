@@ -2171,24 +2171,30 @@
   }
   function fmtToggle(s, onChange) {
     const wrap = document.createElement('div');
-    wrap.style.cssText = 'display:flex;gap:8px;margin-bottom:10px;';
-    [24, 40].forEach(fmt => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.textContent = fmt + '面（' + LABEL_FORMATS[fmt].cols + '列×' + LABEL_FORMATS[fmt].rows + '段）';
-      const active = s.fmt === fmt;
-      b.style.cssText = 'flex:1;padding:8px;border-radius:7px;cursor:pointer;font-weight:bold;'
-        + (active ? 'border:2px solid #176743;background:#e7f2ec;color:#176743;' : 'border:1px solid #bbb;background:#fff;color:#555;');
-      b.addEventListener('click', () => {
-        if (s.fmt === fmt) return;
-        const cur = labelSettings();
-        saveLabelSettings({ ...cur, pos: s.pos });
-        onChange(labelSettings());
-      });
-      wrap.appendChild(b);
+    wrap.style.cssText = 'display:flex;gap:6px;align-items:center;margin-bottom:10px;';
+    const lab = document.createElement('label');
+    lab.textContent = '用紙:';
+    lab.style.cssText = 'font-size:13px;font-weight:bold;flex:none;';
+    const sel = document.createElement('select');
+    sel.style.cssText = 'flex:1;padding:8px;border:1px solid #bbb;border-radius:7px;font-size:14px;background:#fff;';
+    ['24m', 24, 40].forEach(fmt => {
+      const o = document.createElement('option');
+      o.value = String(fmt);
+      o.textContent = LABEL_FORMATS[fmt].label;
+      if (String(s.fmt) === String(fmt)) o.selected = true;
+      sel.appendChild(o);
     });
+    sel.addEventListener('change', () => {
+      const fmt = sel.value === '24m' ? '24m' : Number(sel.value);
+      if (String(s.fmt) === String(fmt)) return;
+      const cur = labelSettings();
+      saveLabelSettings({ ...cur, fmt, pos: (cur.posByFmt && cur.posByFmt[fmt]) || 0 });
+      onChange(labelSettings());
+    });
+    wrap.append(lab, sel);
     return wrap;
   }
+
   function captureCode() {
     let bestQr = null;
     let bestBar = null;
