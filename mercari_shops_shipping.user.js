@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.25
+// @version      1.8.26
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2394,7 +2394,7 @@
       nick: r.nick.value.trim(),
       checked: r.check.checked
     })), s.pos);
-    rows.forEach(r => [r.check, r.code, r.qty, r.nick].forEach(el => el.addEventListener('change', persistEdits)));
+    rows.forEach(r => [r.check, r.code, r.qty, r.nick].forEach(el => { el.addEventListener('change', persistEdits); el.addEventListener('input', persistEdits); }));
     const btns = document.createElement('div');
     btns.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
     const cancel = document.createElement('button');
