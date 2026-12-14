@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.13
+// @version      1.8.14
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -26,7 +26,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.8.13';
+  const VERSION = '1.8.14';
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari_shops_shipping.user.js';
   const HOST_ID = 'fc-shops-clickpost';
   const PREFIX = 'fc_clickpost_transfer_';
@@ -2229,10 +2229,10 @@
     style.textContent = '#fc-label-root{display:none}'
       + '@media print{body>*:not(#fc-label-root){display:none!important}'
       + 'html,body{margin:0!important;padding:0!important}'
-      + '#fc-label-root{display:block!important;position:relative;width:209mm;height:296mm;overflow:hidden;color:#000;font-family:sans-serif}'
+      + '#fc-label-root{display:block!important;position:relative;width:210mm;height:297mm;overflow:hidden;color:#000;font-family:sans-serif}'
       + '#fc-label-root .cell{position:absolute;overflow:hidden;box-sizing:border-box;padding:1.5mm;display:flex;align-items:center;justify-content:center;gap:2mm}'
       + '#fc-label-root .code{font-family:monospace;font-weight:bold;font-size:12pt;letter-spacing:0;white-space:nowrap}'
-      + '#fc-label-root .nm{font-size:10pt;margin-top:1mm}'
+      + '#fc-label-root .nm{font-size:9pt;margin-top:0.5mm;white-space:nowrap;overflow:hidden;max-width:100%}'
       + '#fc-label-root .uke{font-size:8pt;margin-top:1mm}'
       + '@page{size:A4;margin:0}}';
     let root = document.getElementById('fc-label-root');
@@ -2241,22 +2241,24 @@
     const row = Math.floor(s.pos / s.cols);
     const x = s.left + col * s.w + (s.offX || 0);
     const y = s.top + row * s.h + (s.offY || 0);
-    const qrMm = Math.min(s.h - 8.7, 21); // ずれ対策: 上下に約4.3mmの余白
+    const qrMm = Math.min(s.h - 10.7, 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
     const esc = t => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
     if (info.kind === 'barcode') {
       root.innerHTML = '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;flex-direction:column;justify-content:center;gap:0.5mm;text-align:center;">'
-        + '<img src="' + info.qr + '" style="width:' + (s.w - 10) + 'mm;height:' + Math.max(8, s.h - 16) + 'mm;object-fit:contain;">'
+        + '<img src="' + info.qr + '" style="width:' + (s.w - 10) + 'mm;height:' + Math.max(8, s.h - 19) + 'mm;object-fit:contain;">'
         + (info.number ? '<div style="font-family:monospace;font-weight:bold;font-size:7pt;white-space:nowrap;">' + esc(info.number) + '</div>' : '')
         + '<div><span class="code">' + esc(info.code) + (info.qty ? ' ×' + info.qty : '') + '</span>'
         + (info.uketsuke ? '　<span class="uke">受付番号 ' + esc(info.uketsuke) + '</span>' : '')
         + '</div>'
         + (info.nick && normName(info.nick) !== normName(info.name) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
+        + (info.name ? '<div class="nm">' + esc(info.name) + ' 様</div>' : '')
         + '</div>';
     } else {
       root.innerHTML = '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;">'
-        + '<img src="' + info.qr + '" style="width:' + qrMm + 'mm;height:' + qrMm + 'mm;">'
-        + '<div><div class="code">' + esc(info.code) + (info.qty ? ' ×' + info.qty : '') + '</div>'
+        + '<img src="' + info.qr + '" style="width:' + qrMm + 'mm;height:' + qrMm + 'mm;flex:none;">'
+        + '<div style="min-width:0;"><div class="code">' + esc(info.code) + (info.qty ? ' ×' + info.qty : '') + '</div>'
         + (info.nick && normName(info.nick) !== normName(info.name) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
+        + (info.name ? '<div class="nm">' + esc(info.name) + ' 様</div>' : '')
         + (info.uketsuke ? '<div class="uke">受付番号 ' + esc(info.uketsuke) + '</div>' : '')
         + '</div></div>';
     }
@@ -2447,7 +2449,7 @@
       + '@media print{body>*:not(#fc-label-root){display:none!important}'
       + 'html,body{margin:0!important;padding:0!important}'
       + '#fc-label-root{display:block!important;color:#000;font-family:sans-serif}'
-      + '#fc-label-root .sheet{position:relative;width:209mm;height:296mm;overflow:hidden}'
+      + '#fc-label-root .sheet{position:relative;width:210mm;height:297mm;overflow:hidden}'
       + '#fc-label-root .cell{position:absolute;box-sizing:border-box;border:0.3mm solid #000;font-size:14pt;font-weight:bold;padding:2mm}'
       + '@page{size:A4;margin:0}}';
     let root = document.getElementById('fc-label-root');
@@ -2543,7 +2545,7 @@
       + '@media print{body>*:not(#fc-label-root){display:none!important}'
       + 'html,body{margin:0!important;padding:0!important}'
       + '#fc-label-root{display:block!important;color:#000;font-family:sans-serif}'
-      + '#fc-label-root .sheet{position:relative;width:209mm;height:296mm;overflow:hidden;page-break-after:always}'
+      + '#fc-label-root .sheet{position:relative;width:210mm;height:297mm;overflow:hidden;page-break-after:always}'
       + '#fc-label-root .cell{position:absolute;overflow:hidden;box-sizing:border-box;padding:1.5mm;display:flex;align-items:center;justify-content:center;gap:2mm}'
       + '#fc-label-root .code{font-family:monospace;font-weight:bold;font-size:11pt;letter-spacing:0;white-space:nowrap}'
       + '#fc-label-root .nm{font-size:9pt;margin-top:0.5mm;white-space:nowrap;overflow:hidden}'
@@ -2560,18 +2562,20 @@
       const p = pos % perSheet;
       const x = s.left + (p % s.cols) * s.w + (s.offX || 0);
       const y = s.top + Math.floor(p / s.cols) * s.h + (s.offY || 0);
-      const qrMm = Math.min(s.h - 8.7, 21); // ずれ対策: 上下に約4.3mmの余白
+      const qrMm = Math.min(s.h - 10.7, 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
       if (info.kind === 'barcode') {
         html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;flex-direction:column;justify-content:center;gap:0.5mm;text-align:center;">'
-          + '<img src="' + info.qr + '" style="width:' + (s.w - 10) + 'mm;height:' + Math.max(8, s.h - 16) + 'mm;object-fit:contain;">'
+          + '<img src="' + info.qr + '" style="width:' + (s.w - 10) + 'mm;height:' + Math.max(8, s.h - 18) + 'mm;object-fit:contain;">'
           + (info.number ? '<div style="font-family:monospace;font-weight:bold;font-size:7pt;white-space:nowrap;">' + esc(info.number) + '</div>' : '')
           + '<div><span class="code">' + esc(info.code) + ' ×' + info.qty + '</span>'
-          + (info.uketsuke ? '　<span class="uke">受付 ' + esc(info.uketsuke) + '</span>' : '') + '</div></div>';
+          + (info.uketsuke ? '　<span class="uke">受付 ' + esc(info.uketsuke) + '</span>' : '') + '</div>'
+          + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '') + '</div>';
       } else {
         html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;">'
-          + '<img src="' + info.qr + '" style="width:' + qrMm + 'mm;height:' + qrMm + 'mm;">'
-          + '<div><div class="code">' + esc(info.code) + ' ×' + info.qty + '</div>'
+          + '<img src="' + info.qr + '" style="width:' + qrMm + 'mm;height:' + qrMm + 'mm;flex:none;">'
+          + '<div style="min-width:0;"><div class="code">' + esc(info.code) + ' ×' + info.qty + '</div>'
           + (info.nick && normName(info.nick) !== normName(info.recipient) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
+          + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '')
           + (info.uketsuke ? '<div class="uke">受付 ' + esc(info.uketsuke) + '</div>' : '')
           + '</div></div>';
       }
