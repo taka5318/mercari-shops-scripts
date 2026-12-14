@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.22
+// @version      1.8.23
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2626,6 +2626,11 @@
     };
     setTimeout(attempt, 800);
   }
+  const shortAddr = a => {
+    const t = String(a || '').replace(/\s+/g, ' ').trim();
+    const m = t.match(/^(〒?\d{3}-?\d{4})?\s*(.+?[都道府県].+?[市区町村])/);
+    return m ? ((m[1] ? m[1] + ' ' : '') + m[2]) : t.slice(0, 18);
+  };
   function printBatchLabels(items, s) {
     let style = document.getElementById('fc-label-print-style');
     if (!style) { style = document.createElement('style'); style.id = 'fc-label-print-style'; document.head.appendChild(style); }
@@ -2658,7 +2663,7 @@
           + '<div><span class="code">' + esc(info.code) + ' ×' + info.qty + '</span>'
           + (info.uketsuke ? '　<span class="uke">受付 ' + esc(info.uketsuke) + '</span>' : '') + '</div>'
           + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '')
-          + (info.address ? '<div class="addr">' + esc(info.address) + '</div>' : '') + '</div>';
+          + (info.address ? '<div class="addr">' + esc(shortAddr(info.address)) + '</div>' : '') + '</div>';
       } else {
         html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;">'
           + '<img src="' + info.qr + '" style="width:' + qrMm + 'mm;height:' + qrMm + 'mm;flex:none;">'
@@ -2666,7 +2671,7 @@
           + (info.nick && normName(info.nick) !== normName(info.recipient) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
           + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '')
           + (info.uketsuke ? '<div class="uke">受付 ' + esc(info.uketsuke) + '</div>' : '')
-          + (info.address ? '<div class="addr">' + esc(info.address) + '</div>' : '')
+          + (info.address ? '<div class="addr">' + esc(shortAddr(info.address)) + '</div>' : '')
           + '</div></div>';
       }
     });
@@ -2706,7 +2711,7 @@
       + '<thead><tr class="colhead"><th class="ck">✓</th><th>発送先住所</th><th>ニックネーム</th><th>略記号</th><th>商品名</th><th class="num">個数</th><th>受付番号</th></tr></thead><tbody>';
     items.forEach((info, i) => {
       html += '<tr' + (i % 2 ? ' class="alt"' : '') + '><td class="ck">□</td>'
-        + '<td>' + esc(info.address) + (info.recipient ? '<br>' + esc(info.recipient) + ' 様' : '') + '</td>'
+        + '<td>' + esc(shortAddr(info.address)) + (info.recipient ? '<br>' + esc(info.recipient) + ' 様' : '') + '</td>'
         + '<td><b>' + esc(info.nick) + '</b></td>'
         + '<td style="font-family:monospace;font-weight:bold;">' + esc(info.code) + '</td>'
         + '<td>' + esc(info.product) + '</td>'
