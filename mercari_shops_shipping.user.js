@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.20
+// @version      1.8.21
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2398,6 +2398,7 @@
     print.style.cssText = 'padding:9px 18px;border:none;border-radius:7px;background:#176743;color:#fff;font-weight:bold;cursor:pointer;';
     if (!info.qr) { print.disabled = true; print.style.background = '#999'; }
     print.addEventListener('click', () => {
+      persistEdits();
       info.code = codeInput.value.trim().toUpperCase();
       info.nick = nickInput.value.trim();
       info.qty = Math.max(1, parseInt(qtyInput.value, 10) || 1);
@@ -2416,6 +2417,10 @@
   const batchState = () => { try { return JSON.parse(sessionStorage.getItem(BATCH_KEY) || 'null'); } catch (e) { return null; } };
   const saveBatch = st => sessionStorage.setItem(BATCH_KEY, JSON.stringify(st));
   const clearBatch = () => sessionStorage.removeItem(BATCH_KEY);
+  // 収集済みQRのキャッシュ: キャンセルしても集め直さずに確認画面を開き直せる
+  const CACHE_KEY = 'fc_label_batch_cache';
+  const batchCache = () => { try { return JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); } catch (e) { return null; } };
+  const saveBatchCache = (items, pos) => { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), pos, items })); } catch (e) {} };
   function listRows() {
     const links = [...document.querySelectorAll('a')];
     let rows = links.filter(a => a.querySelector('h2') && /品名/.test(a.textContent || ''));
@@ -2537,6 +2542,16 @@
     desc.style.cssText = 'font-size:13px;margin-bottom:10px;';
     desc.textContent = '一覧の' + rows.length + '件を1件ずつ開いてQRを集め、ラベルシートに並べて印刷します。集めている間は画面を操作しないでください。';
     box.appendChild(desc);
+    const cache = batchCache();
+    if (cache && cache.items && cache.items.length) {
+      const d = new Date(cache.at);
+      const cacheBtn = document.createElement('button');
+      cacheBtn.type = 'button';
+      cacheBtn.textContent = '💾 キャッシュから開く（' + cache.items.length + '件・' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0') + '収集）';
+      cacheBtn.style.cssText = 'display:block;width:100%;padding:10px;margin-bottom:10px;border:1px solid #176743;border-radius:7px;background:#eef6f1;color:#176743;font-weight:bold;cursor:pointer;';
+      cacheBtn.addEventListener('click', () => { ov.remove(); openBatchFinishPicker({ pos: s.pos, items: cache.items }); });
+      box.appendChild(cacheBtn);
+    }
     box.appendChild(posGrid(s));
     box.appendChild(offsetInputs(s));
     const btns = document.createElement('div');
@@ -2634,7 +2649,8 @@
           + (info.number ? '<div style="font-family:monospace;font-weight:bold;font-size:7pt;white-space:nowrap;">' + esc(info.number) + '</div>' : '')
           + '<div><span class="code">' + esc(info.code) + ' ×' + info.qty + '</span>'
           + (info.uketsuke ? '　<span class="uke">受付 ' + esc(info.uketsuke) + '</span>' : '') + '</div>'
-          + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '') + '</div>';
+          + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '')
+          + (info.address ? '<div class="addr">' + esc(info.address) + '</div>' : '') + '</div>';
       } else {
         html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;">'
           + '<img src="' + info.qr + '" style="width:' + qrMm + 'mm;height:' + qrMm + 'mm;flex:none;">'
@@ -2642,6 +2658,7 @@
           + (info.nick && normName(info.nick) !== normName(info.recipient) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
           + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '')
           + (info.uketsuke ? '<div class="uke">受付 ' + esc(info.uketsuke) + '</div>' : '')
+          + (info.address ? '<div class="addr">' + esc(info.address) + '</div>' : '')
           + '</div></div>';
       }
     });
@@ -2693,6 +2710,7 @@
   }
   function openBatchFinishPicker(st) {
     clearBatch(); // 確認画面を開いたら収集状態を消す（定期処理が画面を作り直して入力・チェック・スクロールが戻るのを防ぐ）
+    saveBatchCache(st.items, st.pos);
     document.getElementById('fc-batch-overlay')?.remove();
     const s = { ...labelSettings(), pos: st.pos };
     const ok = st.items.filter(i => i.qr).length;
@@ -2709,7 +2727,7 @@
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;gap:6px;align-items:center;padding:4px 0;border-bottom:1px solid #eee;font-size:13px;';
       const check = document.createElement('input');
-      check.type = 'checkbox'; check.checked = !!info.qr; check.disabled = !info.qr;
+      check.type = 'checkbox'; check.checked = info.checked !== undefined ? !!info.checked : !!info.qr; check.disabled = !info.qr;
       const code = document.createElement('input');
       code.value = info.code || ''; code.placeholder = '略号';
       code.style.cssText = 'width:76px;padding:5px;border:1px solid #bbb;border-radius:5px;font-family:monospace;text-transform:uppercase;';
@@ -2731,7 +2749,7 @@
     box.appendChild(posGrid(s));
     box.appendChild(offsetInputs(s));
     const note = document.createElement('div');
-    note.textContent = '印刷は「実際のサイズ（100%）」「余白なし」で。シートの面数を超える分は次のシートに続きます。';
+    note.textContent = '印刷は「実際のサイズ（100%）」「余白なし」で。キャンセルしても収集済みQRはキャッシュに残り、次回「キャッシュから開く」で再開できます。';
     note.style.cssText = 'font-size:12px;color:#555;margin-bottom:12px;';
     box.appendChild(note);
     const btns = document.createElement('div');
@@ -2743,7 +2761,15 @@
     const confirmBtn = document.createElement('button');
     confirmBtn.type = 'button'; confirmBtn.textContent = '確認用A4印刷';
     confirmBtn.style.cssText = 'padding:9px 14px;border:1px solid #176743;border-radius:7px;background:#fff;color:#176743;font-weight:bold;cursor:pointer;margin-right:auto;';
+    const persistEdits = () => saveBatchCache(rows.map(r => ({
+      ...r.info,
+      code: r.code.value.trim().toUpperCase(),
+      qty: Math.max(1, parseInt(r.qty.value, 10) || 1),
+      nick: r.nick.value.trim(),
+      checked: r.check.checked
+    })), s.pos);
     confirmBtn.addEventListener('click', () => {
+      persistEdits();
       const selected = rows.filter(r => r.check.checked).map(r => ({
         ...r.info,
         code: r.code.value.trim().toUpperCase(),
