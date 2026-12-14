@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.24
+// @version      1.8.25
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2642,7 +2642,8 @@
       + '#fc-label-root .cell{position:absolute;overflow:hidden;box-sizing:border-box;padding:1.5mm;display:flex;align-items:center;justify-content:center;gap:2mm}'
       + '#fc-label-root .code{font-family:monospace;font-weight:bold;font-size:11pt;letter-spacing:0;white-space:nowrap}'
       + '#fc-label-root .nm{font-size:9pt;margin-top:0.5mm;white-space:nowrap;overflow:hidden}'
-      + '#fc-label-root .uke{font-size:8pt;margin-top:0.5mm}'
+      + '#fc-label-root .uke{font-size:8pt;margin-top:0.5mm;white-space:nowrap}'
+      + '#fc-label-root .addr{font-size:8.5pt;margin-top:0.5mm;line-height:1.25;white-space:nowrap;overflow:hidden}'
       + '@page{size:A4;margin:0}}';
     let root = document.getElementById('fc-label-root');
     if (!root) { root = document.createElement('div'); root.id = 'fc-label-root'; document.body.appendChild(root); }
@@ -2711,7 +2712,7 @@
       + '<thead><tr class="colhead"><th class="ck">✓</th><th>発送先住所</th><th>ニックネーム</th><th>略記号</th><th>商品名</th><th class="num">個数</th><th>受付番号</th></tr></thead><tbody>';
     items.forEach((info, i) => {
       html += '<tr' + (i % 2 ? ' class="alt"' : '') + '><td class="ck">□</td>'
-        + '<td>' + esc(shortAddr(info.address)) + (info.recipient ? '<br>' + esc(info.recipient) + ' 様' : '') + '</td>'
+        + '<td>' + esc(info.address) + (info.recipient ? '<br>' + esc(info.recipient) + ' 様' : '') + '</td>'
         + '<td><b>' + esc(info.nick) + '</b></td>'
         + '<td style="font-family:monospace;font-weight:bold;">' + esc(info.code) + '</td>'
         + '<td>' + esc(info.product) + '</td>'
