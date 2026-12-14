@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.15
+// @version      1.8.18
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2154,15 +2154,17 @@
     return hit;
   }
   const LABEL_FORMATS = {
-    40: { cols: 4, rows: 10, w: 52.5, h: 29.7 },
-    24: { cols: 3, rows: 8, w: 70, h: 37.125 },
+    40: { cols: 4, rows: 10, w: 52.5, h: 29.7, left: 0, top: 0, label: '40面 余白なし（52.5×29.7mm）' },
+    24: { cols: 3, rows: 8, w: 70, h: 37.125, left: 0, top: 0, label: '24面 余白なし（70×37.1mm）' },
+    // エーワン31512（24面四辺余白）: 1片66×33.9mm、左右余白6mm・上下余白12.9mm
+    '24m': { cols: 3, rows: 8, w: 66, h: 33.9, left: 6, top: 12.9, label: 'エーワン 31512（24面 四辺余白 66×33.9mm）' },
   };
   function labelSettings() {
     const s = store.get(LABEL_KEY) || {};
     const fmt = LABEL_FORMATS[s.fmt] ? s.fmt : 40;
     const f = LABEL_FORMATS[fmt];
     return { ...s, fmt, cols: f.cols, rows: f.rows, w: f.w, h: f.h,
-      left: 0, top: 0, offX: s.offX || 0, offY: s.offY || 0,
+      left: f.left || 0, top: f.top || 0, offX: s.offX || 0, offY: s.offY || 0,
       pos: (s.posByFmt && s.posByFmt[fmt]) || 0 };
   }
   function saveLabelSettings(s) {
@@ -2278,7 +2280,7 @@
     const row = Math.floor(s.pos / s.cols);
     const x = s.left + col * s.w + (s.offX || 0);
     const y = s.top + row * s.h + (s.offY || 0);
-    const qrMm = Math.min(s.h - 10.7, s.fmt === 24 ? 26 : 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
+    const qrMm = Math.min(s.h - 10.7, s.cols === 3 ? 26 : 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
     const esc = t => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
     if (info.kind === 'barcode') {
       root.innerHTML = '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;flex-direction:column;justify-content:center;gap:0.5mm;text-align:center;">'
@@ -2313,7 +2315,7 @@
     box.style.cssText = 'background:#fff;color:#111;border-radius:10px;padding:16px;width:min(92vw,430px);max-height:92vh;overflow:auto;font-family:sans-serif;';
     ov.appendChild(box);
     const title = document.createElement('div');
-    title.textContent = '🏷 ' + s.fmt + '面ラベルに印刷';
+    title.textContent = '🏷 ラベルに印刷（' + LABEL_FORMATS[s.fmt].label + '）';
     title.style.cssText = 'font-size:17px;font-weight:bold;margin-bottom:6px;';
     box.appendChild(title);
     if (!info.qr) {
@@ -2371,7 +2373,7 @@
     let toggle = null;
     const onFmt = ns => {
       Object.assign(s, ns);
-      title.textContent = '🏷 ' + s.fmt + '面ラベルに印刷';
+      title.textContent = '🏷 ラベルに印刷（' + LABEL_FORMATS[s.fmt].label + '）';
       const ng = buildGrid();
       grid.replaceWith(ng); grid = ng;
       const nt = fmtToggle(s, onFmt);
@@ -2622,7 +2624,7 @@
       const p = pos % perSheet;
       const x = s.left + (p % s.cols) * s.w + (s.offX || 0);
       const y = s.top + Math.floor(p / s.cols) * s.h + (s.offY || 0);
-      const qrMm = Math.min(s.h - 10.7, s.fmt === 24 ? 26 : 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
+      const qrMm = Math.min(s.h - 10.7, s.cols === 3 ? 26 : 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
       if (info.kind === 'barcode') {
         html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;flex-direction:column;justify-content:center;gap:0.5mm;text-align:center;">'
           + '<img src="' + info.qr + '" style="width:' + (s.w - 10) + 'mm;height:' + Math.max(8, s.h - 18) + 'mm;object-fit:contain;">'
