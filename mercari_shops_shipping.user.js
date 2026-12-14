@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.14
+// @version      1.8.15
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2153,10 +2153,41 @@
     if (hit) hit.matchedBy = byBoth.length ? 'name+postal' : 'name';
     return hit;
   }
+  const LABEL_FORMATS = {
+    40: { cols: 4, rows: 10, w: 52.5, h: 29.7 },
+    24: { cols: 3, rows: 8, w: 70, h: 37.125 },
+  };
   function labelSettings() {
-    const s = store.get(LABEL_KEY);
-    if (s && s.cols) return s;
-    return { cols: 4, rows: 10, w: 52.5, h: 29.7, left: 0, top: 0, offX: 0, offY: 0, pos: 0 };
+    const s = store.get(LABEL_KEY) || {};
+    const fmt = LABEL_FORMATS[s.fmt] ? s.fmt : 40;
+    const f = LABEL_FORMATS[fmt];
+    return { ...s, fmt, cols: f.cols, rows: f.rows, w: f.w, h: f.h,
+      left: 0, top: 0, offX: s.offX || 0, offY: s.offY || 0,
+      pos: (s.posByFmt && s.posByFmt[fmt]) || 0 };
+  }
+  function saveLabelSettings(s) {
+    const posByFmt = { ...(s.posByFmt || {}), [s.fmt]: s.pos };
+    store.set(LABEL_KEY, { fmt: s.fmt, offX: s.offX || 0, offY: s.offY || 0, posByFmt });
+  }
+  function fmtToggle(s, onChange) {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;gap:8px;margin-bottom:10px;';
+    [24, 40].forEach(fmt => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = fmt + '面（' + LABEL_FORMATS[fmt].cols + '列×' + LABEL_FORMATS[fmt].rows + '段）';
+      const active = s.fmt === fmt;
+      b.style.cssText = 'flex:1;padding:8px;border-radius:7px;cursor:pointer;font-weight:bold;'
+        + (active ? 'border:2px solid #176743;background:#e7f2ec;color:#176743;' : 'border:1px solid #bbb;background:#fff;color:#555;');
+      b.addEventListener('click', () => {
+        if (s.fmt === fmt) return;
+        const cur = labelSettings();
+        saveLabelSettings({ ...cur, pos: s.pos });
+        onChange(labelSettings());
+      });
+      wrap.appendChild(b);
+    });
+    return wrap;
   }
   function captureCode() {
     let bestQr = null;
@@ -2241,7 +2272,7 @@
     const row = Math.floor(s.pos / s.cols);
     const x = s.left + col * s.w + (s.offX || 0);
     const y = s.top + row * s.h + (s.offY || 0);
-    const qrMm = Math.min(s.h - 10.7, 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
+    const qrMm = Math.min(s.h - 10.7, s.fmt === 24 ? 26 : 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
     const esc = t => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
     if (info.kind === 'barcode') {
       root.innerHTML = '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;flex-direction:column;justify-content:center;gap:0.5mm;text-align:center;">'
@@ -2276,7 +2307,7 @@
     box.style.cssText = 'background:#fff;color:#111;border-radius:10px;padding:16px;width:min(92vw,430px);max-height:92vh;overflow:auto;font-family:sans-serif;';
     ov.appendChild(box);
     const title = document.createElement('div');
-    title.textContent = '🏷 40面ラベルに印刷';
+    title.textContent = '🏷 ' + s.fmt + '面ラベルに印刷';
     title.style.cssText = 'font-size:17px;font-weight:bold;margin-bottom:6px;';
     box.appendChild(title);
     if (!info.qr) {
@@ -2310,24 +2341,40 @@
     guide.textContent = '▲ シートの上辺（この向きで給紙）';
     guide.style.cssText = 'text-align:center;font-weight:bold;margin-bottom:6px;';
     box.appendChild(guide);
-    const grid = document.createElement('div');
-    grid.style.cssText = 'display:grid;gap:3px;margin-bottom:10px;grid-template-columns:repeat(' + s.cols + ',1fr);';
+    let grid = null;
+    const buildGrid = () => {
+      const g = document.createElement('div');
+      g.style.cssText = 'display:grid;gap:3px;margin-bottom:10px;grid-template-columns:repeat(' + s.cols + ',1fr);';
+      const cells = [];
+      const paint = () => cells.forEach((c, i) => {
+        c.style.background = i === s.pos ? '#176743' : '#eef3f0';
+        c.style.color = i === s.pos ? '#fff' : '#555';
+      });
+      for (let i = 0; i < s.cols * s.rows; i++) {
+        const c = document.createElement('button');
+        c.type = 'button';
+        c.textContent = i + 1;
+        c.style.cssText = 'padding:7px 0;border:1px solid #c9d6cf;border-radius:5px;cursor:pointer;font-size:12px;';
+        c.addEventListener('click', () => { s.pos = i; paint(); });
+        cells.push(c);
+        g.appendChild(c);
+      }
+      paint();
+      return g;
+    };
+    let toggle = null;
+    const onFmt = ns => {
+      Object.assign(s, ns);
+      title.textContent = '🏷 ' + s.fmt + '面ラベルに印刷';
+      const ng = buildGrid();
+      grid.replaceWith(ng); grid = ng;
+      const nt = fmtToggle(s, onFmt);
+      toggle.replaceWith(nt); toggle = nt;
+    };
+    toggle = fmtToggle(s, onFmt);
+    box.appendChild(toggle);
+    grid = buildGrid();
     box.appendChild(grid);
-    const cells = [];
-    const paint = () => cells.forEach((c, i) => {
-      c.style.background = i === s.pos ? '#176743' : '#eef3f0';
-      c.style.color = i === s.pos ? '#fff' : '#555';
-    });
-    for (let i = 0; i < s.cols * s.rows; i++) {
-      const c = document.createElement('button');
-      c.type = 'button';
-      c.textContent = i + 1;
-      c.style.cssText = 'padding:7px 0;border:1px solid #c9d6cf;border-radius:5px;cursor:pointer;font-size:12px;';
-      c.addEventListener('click', () => { s.pos = i; paint(); });
-      cells.push(c);
-      grid.appendChild(c);
-    }
-    paint();
     const note = document.createElement('div');
     note.textContent = '印刷は「実際のサイズ（100%）」「余白なし」で。最初は普通紙で位置と裏表を確認してください。';
     note.style.cssText = 'font-size:12px;color:#555;margin-bottom:12px;';
@@ -2346,7 +2393,7 @@
       info.code = codeInput.value.trim().toUpperCase();
       info.nick = nickInput.value.trim();
       info.qty = Math.max(1, parseInt(qtyInput.value, 10) || 1);
-      store.set(LABEL_KEY, { ...s, pos: (s.pos + 1) % (s.cols * s.rows) });
+      saveLabelSettings({ ...s, pos: (s.pos + 1) % (s.cols * s.rows) });
       ov.remove();
       printQrLabel(info, s);
     });
@@ -2400,7 +2447,14 @@
       cells.push(c); grid.appendChild(c);
     }
     paint();
-    wrap.append(guide, grid);
+    let toggle = null;
+    const onFmt = ns => {
+      Object.assign(s, ns);
+      const ng = posGrid(s, onPick);
+      wrap.replaceWith(ng);
+    };
+    toggle = fmtToggle(s, onFmt);
+    wrap.append(toggle, guide, grid);
     return wrap;
   }
   function pickerShell(titleText) {
@@ -2467,10 +2521,10 @@
     const rows = listRows();
     if (!rows.length) { alert('送り状の一覧が見つかりませんでした。「作成した送り状を見る」一覧で押してください。'); return; }
     const s = labelSettings();
-    const { ov, box } = pickerShell('🏷 まとめて40面ラベル（' + rows.length + '件）');
+    const { ov, box } = pickerShell('🏷 まとめてラベル印刷（' + rows.length + '件）');
     const desc = document.createElement('div');
     desc.style.cssText = 'font-size:13px;margin-bottom:10px;';
-    desc.textContent = '一覧の' + rows.length + '件を1件ずつ開いてQRを集め、40面シートに並べて印刷します。集めている間は画面を操作しないでください。';
+    desc.textContent = '一覧の' + rows.length + '件を1件ずつ開いてQRを集め、ラベルシートに並べて印刷します。集めている間は画面を操作しないでください。';
     box.appendChild(desc);
     box.appendChild(posGrid(s));
     box.appendChild(offsetInputs(s));
@@ -2479,7 +2533,7 @@
     const calib = document.createElement('button');
     calib.type = 'button'; calib.textContent = '位置合わせテスト印刷';
     calib.style.cssText = 'padding:9px 14px;border:1px solid #176743;border-radius:7px;background:#fff;color:#176743;cursor:pointer;margin-right:auto;';
-    calib.addEventListener('click', () => { store.set(LABEL_KEY, { ...labelSettings(), offX: s.offX || 0, offY: s.offY || 0 }); printCalibration(s); });
+    calib.addEventListener('click', () => { saveLabelSettings(s); printCalibration(s); });
     btns.appendChild(calib);
     const cancel = document.createElement('button');
     cancel.type = 'button'; cancel.textContent = 'キャンセル';
@@ -2489,7 +2543,7 @@
     start.type = 'button'; start.textContent = 'QRを集める';
     start.style.cssText = 'padding:9px 18px;border:none;border-radius:7px;background:#176743;color:#fff;font-weight:bold;cursor:pointer;';
     start.addEventListener('click', () => {
-      store.set(LABEL_KEY, { ...labelSettings(), offX: s.offX || 0, offY: s.offY || 0 });
+      saveLabelSettings(s);
       saveBatch({ pos: s.pos, next: 0, total: rows.length, items: [], clickedAt: 0 });
       ov.remove();
       batchStep();
@@ -2562,7 +2616,7 @@
       const p = pos % perSheet;
       const x = s.left + (p % s.cols) * s.w + (s.offX || 0);
       const y = s.top + Math.floor(p / s.cols) * s.h + (s.offY || 0);
-      const qrMm = Math.min(s.h - 10.7, 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
+      const qrMm = Math.min(s.h - 10.7, s.fmt === 24 ? 26 : 19); // ずれ・横切れ対策: 上下左右に約5mmの余白
       if (info.kind === 'barcode') {
         html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;flex-direction:column;justify-content:center;gap:0.5mm;text-align:center;">'
           + '<img src="' + info.qr + '" style="width:' + (s.w - 10) + 'mm;height:' + Math.max(8, s.h - 18) + 'mm;object-fit:contain;">'
@@ -2703,7 +2757,7 @@
       const unmatched = selected.filter(x => !x.matched || x.matchedBy === 'name' || !x.code);
       if (unmatched.length && !confirm('照合が不十分な荷物（未照合・氏名のみ照合・略記号なし）が' + unmatched.length + '件あります（受付番号: ' + unmatched.map(x => x.uketsuke || '?').join(', ') + '）。商品コード・個数が合っているか確認しましたか？')) return;
       if (!selected.length) { alert('印刷する荷物を選んでください。'); return; }
-      store.set(LABEL_KEY, { ...s, pos: (s.pos + selected.length) % (s.cols * s.rows) });
+      saveLabelSettings({ ...s, pos: (s.pos + selected.length) % (s.cols * s.rows) });
       clearBatch();
       ov.remove();
       printBatchLabels(selected, s);
@@ -2722,7 +2776,7 @@
           const bb = document.createElement('button');
           bb.id = 'fc-batch-btn';
           bb.type = 'button';
-          bb.textContent = '🏷 まとめて40面ラベルに印刷';
+          bb.textContent = '🏷 まとめてラベルに印刷';
           bb.style.cssText = 'display:block;margin:12px auto;padding:11px 22px;border:none;border-radius:8px;background:#176743;color:#fff;font-size:15px;font-weight:bold;cursor:pointer;';
           bb.addEventListener('click', openBatchStartPicker);
           h1list.after(bb);
@@ -2737,7 +2791,7 @@
       const btn = document.createElement('button');
       btn.id = 'fc-label-btn';
       btn.type = 'button';
-      btn.textContent = '🏷 40面ラベルに印刷';
+      btn.textContent = '🏷 QRラベルに印刷（24面/40面）';
       btn.style.cssText = 'display:block;margin:12px auto;padding:11px 22px;border:none;border-radius:8px;background:#176743;color:#fff;font-size:15px;font-weight:bold;cursor:pointer;';
       btn.addEventListener('click', () => {
         const page = yamatoPageInfo();
