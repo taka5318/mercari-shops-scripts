@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.18
+// @version      1.8.19
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2417,7 +2417,10 @@
   const saveBatch = st => sessionStorage.setItem(BATCH_KEY, JSON.stringify(st));
   const clearBatch = () => sessionStorage.removeItem(BATCH_KEY);
   function listRows() {
-    return [...document.querySelectorAll('a')].filter(a => a.querySelector('h2') && /品名/.test(a.textContent || ''));
+    const links = [...document.querySelectorAll('a')];
+    let rows = links.filter(a => a.querySelector('h2') && /品名/.test(a.textContent || ''));
+    if (!rows.length) rows = links.filter(a => /品名|発送予定日|宅急便/.test(a.textContent || '') && (a.getAttribute('href') || '').length > 1);
+    return rows;
   }
   function batchOverlay(text) {
     let ov = document.getElementById('fc-batch-overlay');
@@ -2779,7 +2782,7 @@
     let batchDetailDone = false;
     setInterval(() => {
       const h1list = [...document.querySelectorAll('h1')].find(n => n.textContent.includes('荷物一覧'));
-      if (h1list && listRows().length) {
+      if (h1list) {
         if (!document.getElementById('fc-batch-btn')) {
           const bb = document.createElement('button');
           bb.id = 'fc-batch-btn';
