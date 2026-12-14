@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.19
+// @version      1.8.20
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2692,10 +2692,11 @@
     window.print();
   }
   function openBatchFinishPicker(st) {
+    clearBatch(); // 確認画面を開いたら収集状態を消す（定期処理が画面を作り直して入力・チェック・スクロールが戻るのを防ぐ）
     document.getElementById('fc-batch-overlay')?.remove();
     const s = { ...labelSettings(), pos: st.pos };
     const ok = st.items.filter(i => i.qr).length;
-    const { ov, box } = pickerShell('🏷 まとめて40面ラベル（' + ok + '/' + st.items.length + '件取得）');
+    const { ov, box } = pickerShell('🏷 まとめてラベル印刷（' + ok + '/' + st.items.length + '件取得）');
     if (ok < st.items.length) {
       const warn = document.createElement('div');
       warn.style.cssText = 'font-size:13px;color:#b00020;margin-bottom:8px;';
@@ -2730,7 +2731,7 @@
     box.appendChild(posGrid(s));
     box.appendChild(offsetInputs(s));
     const note = document.createElement('div');
-    note.textContent = '印刷は「実際のサイズ（100%）」「余白なし」で。40面を超える分は次のシートに続きます。';
+    note.textContent = '印刷は「実際のサイズ（100%）」「余白なし」で。シートの面数を超える分は次のシートに続きます。';
     note.style.cssText = 'font-size:12px;color:#555;margin-bottom:12px;';
     box.appendChild(note);
     const btns = document.createElement('div');
