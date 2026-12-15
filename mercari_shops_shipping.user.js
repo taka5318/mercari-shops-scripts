@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.27
+// @version      1.8.28
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -2250,6 +2250,8 @@
     const scope = destIdx >= 0 ? text.slice(destIdx) : text;
     const nameM = [...scope.matchAll(/([^\s\n]+(?:[\s　][^\s\n]+)?)\s*さま/g)].find(m => !/お客|ご依頼主|お客様/.test(m[1]));
     const num = text.match(/\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{3}/);
+    const den = text.match(/(?:送り状番号|伝票番号|お問い合わせ送り状No\.?|送り状No\.?)\s*[:：]?\s*(\d{4}-\d{4}-\d{4}|\d{12})/)
+      || text.match(/(\d{4}-\d{4}-\d{4})(?!-\d)/);
     const lines = text.split('\n').map(t => t.trim()).filter(Boolean);
     const zipIdx = lines.findIndex(t => /^〒\s*\d{3}-\d{4}/.test(t));
     let address = '';
@@ -2260,7 +2262,7 @@
         address += ' ' + lines[i];
       }
     }
-    return { uketsuke: uke ? uke[1] : '', postal: zip ? zip[1] + zip[2] : '', name: nameM ? nameM[1] : '', number: num ? num[0] : '', address };
+    return { uketsuke: uke ? uke[1] : '', postal: zip ? zip[1] + zip[2] : '', name: nameM ? nameM[1] : '', number: num ? num[0] : '', denpyo: den ? den[1] : '', address };
   }
   function printQrLabel(info, s) {
     let style = document.getElementById('fc-label-print-style');
@@ -2288,6 +2290,7 @@
         + (info.number ? '<div style="font-family:monospace;font-weight:bold;font-size:7pt;white-space:nowrap;">' + esc(info.number) + '</div>' : '')
         + '<div><span class="code">' + esc(info.code) + (info.qty ? ' ×' + info.qty : '') + '</span>'
         + (info.uketsuke ? '　<span class="uke">受付番号 ' + esc(info.uketsuke) + '</span>' : '')
+        + (info.denpyo ? '<div class="uke">伝票 ' + esc(info.denpyo) + '</div>' : '')
         + '</div>'
         + (info.nick && normName(info.nick) !== normName(info.name) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
         + (info.name ? '<div class="nm">' + esc(info.name) + ' 様</div>' : '')
@@ -2299,6 +2302,7 @@
         + (info.nick && normName(info.nick) !== normName(info.name) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
         + (info.name ? '<div class="nm">' + esc(info.name) + ' 様</div>' : '')
         + (info.uketsuke ? '<div class="uke">受付番号 ' + esc(info.uketsuke) + '</div>' : '')
+        + (info.denpyo ? '<div class="uke">伝票 ' + esc(info.denpyo) + '</div>' : '')
         + '</div></div>';
     }
     const img = root.querySelector('img');
@@ -2599,7 +2603,7 @@
       const matchedRaw = matchSnapshot(page.name, page.postal);
         const matched = (matchedRaw && !matchedRaw.ambiguous) ? matchedRaw : null;
       st.items.push({
-        qr: cap.src, kind: cap.kind, number: page.number, uketsuke: page.uketsuke,
+        qr: cap.src, kind: cap.kind, number: page.number, uketsuke: page.uketsuke, denpyo: page.denpyo || '',
         code: matched ? productCodeFor(matched.product) : '',
         qty: matched ? (matched.qty || 1) : 1,
         nick: matched ? (matched.nick || '') : '',
@@ -2654,6 +2658,7 @@
           + (info.number ? '<div style="font-family:monospace;font-weight:bold;font-size:7pt;white-space:nowrap;">' + esc(info.number) + '</div>' : '')
           + '<div><span class="code">' + esc(info.code) + ' ×' + info.qty + '</span>'
           + (info.uketsuke ? '　<span class="uke">受付 ' + esc(info.uketsuke) + '</span>' : '') + '</div>'
+          + (info.denpyo ? '<div class="uke">伝票 ' + esc(info.denpyo) + '</div>' : '')
           + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '')
           + (info.address ? '<div class="addr">' + esc(shortAddr(info.address)) + '</div>' : '') + '</div>';
       } else {
@@ -2663,6 +2668,7 @@
           + (info.nick && normName(info.nick) !== normName(info.recipient) ? '<div class="nm">' + esc(info.nick) + '</div>' : '')
           + (info.recipient ? '<div class="nm">' + esc(info.recipient) + ' 様</div>' : '')
           + (info.uketsuke ? '<div class="uke">受付 ' + esc(info.uketsuke) + '</div>' : '')
+          + (info.denpyo ? '<div class="uke">伝票 ' + esc(info.denpyo) + '</div>' : '')
           + (info.address ? '<div class="addr">' + esc(shortAddr(info.address)) + '</div>' : '')
           + '</div></div>';
       }
@@ -2840,6 +2846,7 @@ confirmBtn.addEventListener('click', () => {
           number: page.number,
           name: page.name,
           uketsuke: page.uketsuke,
+          denpyo: page.denpyo || '',
           matched,
           nick: matched ? (matched.nick || '') : '',
           code: matched ? productCodeFor(matched.product) : '',
