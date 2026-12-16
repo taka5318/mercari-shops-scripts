@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.14
+// @version 1.10.15
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.14';
+var SCRIPT_VERSION = '1.10.15';
 
 function loadStore() {
 try {
@@ -921,7 +921,14 @@ if (!codes.length && document.body) {
 var c2 = productCodeFor(document.body.innerText || '');
 if (c2) codes.push(c2);
 }
-return { code: codes.join(' '), qty: (o && o.qty) || 1 };
+return { code: codes.join(' '), qty: (o && o.qty) || 1, buyer: (o && o.buyer) || '' };
+}
+
+function parseWaybill(bodyText) {
+var m = (bodyText || '').match(/送り状番号\s*[:：]?\s*(\d{4}-\d{4}-\d{4}|\d{12})/);
+if (!m) return '';
+var d = m[1].replace(/-/g, '');
+return d.slice(0, 4) + '-' + d.slice(4, 8) + '-' + d.slice(8, 12);
 }
 
 function captureBarcode() {
@@ -948,7 +955,18 @@ var bodyText = document.body ? document.body.innerText : '';
 var numM = bodyText.match(/\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{3}/);
 var ukeM = bodyText.match(/受付番号\s*[:：]\s*(\d+)/);
 var info = orderLabelInfo();
-return { src: src, number: numM ? numM[0] : '', uketsuke: ukeM ? ukeM[1] : '', code: info.code, qty: info.qty };
+return { src: src, number: numM ? numM[0] : '', uketsuke: ukeM ? ukeM[1] : '', waybill: parseWaybill(bodyText), code: info.code, qty: info.qty, buyer: info.buyer };
+}
+
+function captureWaybillOnly() {
+// バーコード画面以外（配送手続き画面など）でも、送り状番号が表示されていればラベルを出せるようにする
+if (!/\/orders\//.test(location.pathname)) return null;
+var bodyText = document.body ? document.body.innerText : '';
+var wb = parseWaybill(bodyText);
+if (!wb) return null;
+var ukeM = bodyText.match(/受付番号\s*[:：]\s*(\d+)/);
+var info = orderLabelInfo();
+return { src: '', number: '', uketsuke: ukeM ? ukeM[1] : '', waybill: wb, code: info.code, qty: info.qty, buyer: info.buyer };
 }
 
 function printLabel(barcode, s) {
@@ -976,13 +994,16 @@ var row = Math.floor(s.pos / s.cols);
 var x = s.left + col * s.w + (s.offX || 0);
 var y = s.top + row * s.h + (s.offY || 0);
 var imgW = s.w - 10; // ずれ対策: 左右に約5mmの余白
-var imgH = Math.max(8, s.h - 15); // ずれ対策: 上下に余白
+var extraLines = (barcode.waybill ? 1 : 0) + (!barcode.src && barcode.buyer ? 1 : 0);
+var imgH = Math.max(8, s.h - 15 - extraLines * 3.2); // ずれ対策: 上下に余白。送り状番号の行ぶんバーコードを低くする
 var numPt = s.w >= 44 ? 7 : (s.w >= 38 ? 6 : 5.5);
 var html = '';
 if (s.topMark) html += '<div class="topmark">▲ 上</div>';
 html += '<div class="cell" style="left:' + x + 'mm;top:' + y + 'mm;width:' + s.w + 'mm;height:' + s.h + 'mm;padding-top:3mm;box-sizing:border-box;">'
-+ '<img src="' + barcode.src + '" style="width:' + imgW + 'mm;height:' + imgH + 'mm;object-fit:contain;">'
++ (barcode.src ? '<img src="' + barcode.src + '" style="width:' + imgW + 'mm;height:' + imgH + 'mm;object-fit:contain;">' : '')
++ (!barcode.src && barcode.buyer ? '<div style="font-size:11pt;font-weight:bold;line-height:1.3;">' + escapeHtml(barcode.buyer) + '</div>' : '')
 + (barcode.number ? '<div class="num" style="font-size:' + numPt + 'pt;white-space:nowrap;line-height:1.25;">' + escapeHtml(barcode.number) + '</div>' : '')
++ (barcode.waybill ? '<div class="num" style="font-size:9pt;white-space:nowrap;line-height:1.3;">送り状 ' + escapeHtml(barcode.waybill) + '</div>' : '')
 + '<div style="line-height:1.3;">'
 + (barcode.code ? '<span class="code">' + escapeHtml(barcode.code) + (barcode.qty ? ' ×' + barcode.qty : '') + '</span>' : (barcode.qty ? '<span class="code">×' + barcode.qty + '</span>' : ''))
 + (barcode.code && barcode.uketsuke ? '　' : '')
@@ -1020,7 +1041,10 @@ grid += '</div>';
 }
 ov.innerHTML = '<div style="background:#fff;border-radius:10px;padding:18px;width:min(480px,94vw);max-height:94vh;overflow:auto;color:#222;font-family:sans-serif;">'
 + '<div style="font-size:17px;font-weight:bold;margin-bottom:6px;">🏷 40面ラベルに印刷</div>'
-+ '<div style="margin-bottom:8px;">商品略号: <b>' + escapeHtml(barcode.code || '（判定できませんでした）') + (barcode.qty ? ' ×' + barcode.qty : '') + '</b></div>'
++ '<div style="margin-bottom:8px;">商品略号: <b>' + escapeHtml(barcode.code || '（判定できませんでした）') + (barcode.qty ? ' ×' + barcode.qty : '') + '</b>'
++ (barcode.waybill ? '<br>送り状番号: <b>' + escapeHtml(barcode.waybill) + '</b>' : '')
++ (barcode.uketsuke ? '<br>受付番号: <b>' + escapeHtml(barcode.uketsuke) + '</b>' : '')
++ '</div>'
 + '<div style="font-size:13px;color:#555;margin-bottom:10px;">印刷するマスを選んでください。次回は次のマスが最初から選ばれます。</div>'
 + '<div style="border:2px solid #333;border-radius:4px;padding:8px 8px 4px;margin-bottom:10px;">'
 + '<div style="text-align:center;font-weight:bold;margin-bottom:6px;">▲ シートの上辺（この向きで給紙）</div>'
@@ -1069,7 +1093,7 @@ function initLabelPrint() {
 // 画面遷移なしでバーコード画面へ進むことがあるため、URLで判定せず常に見張る
 setInterval(function () {
 if (document.getElementById('mss-label-btn')) return;
-var bc = captureBarcode();
+var bc = captureBarcode() || captureWaybillOnly();
 if (!bc) return;
 var btn = document.createElement('button');
 btn.id = 'mss-label-btn';
@@ -1077,16 +1101,29 @@ btn.type = 'button';
 btn.textContent = '🏷 40面ラベルに印刷';
 btn.style.cssText = 'display:block;margin:14px auto;padding:12px 22px;font-size:16px;font-weight:bold;background:#222;color:#fff;border:none;border-radius:8px;cursor:pointer;';
 btn.addEventListener('click', function () {
-var b2 = captureBarcode();
+var b2 = captureBarcode() || captureWaybillOnly();
 if (b2) openLabelPicker(b2);
 });
 var els = document.querySelectorAll('h1,h2,h3,div,span,p');
+var anchored = false;
 for (var i = 0; i < els.length; i++) {
 if (els[i].children.length === 0 && txt(els[i]) === '配送用バーコード') {
 els[i].parentNode.insertBefore(btn, els[i].nextSibling);
+anchored = true;
 break;
 }
 }
+if (!anchored) {
+// 送り状番号だけの画面: 「送り状番号」を含む要素の直後にボタンを置く
+for (var k = 0; k < els.length; k++) {
+if (els[k].children.length === 0 && txt(els[k]).indexOf('送り状番号') !== -1 && els[k].parentNode) {
+els[k].parentNode.insertBefore(btn, els[k].nextSibling);
+anchored = true;
+break;
+}
+}
+}
+if (!anchored && document.body) document.body.appendChild(btn);
 }, 1000);
 }
 
