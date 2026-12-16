@@ -1,0 +1,896 @@
+// ==UserScript==
+// @name         メルカリShops｜らくらく集荷・40面ラベル
+// @namespace    fc-buppan/shops-rakuraku-pickup
+// @version      1.0.3
+// @description  注文一覧の全ページかららくらく便の発送待ちを抽出。公式画面で1件ずつ集荷申し込み後、確認した送り状番号・商品・ニックネームをA4 40面に。自動確定・外部送信なし。
+// @match        https://mercari-shops.com/seller/shops/*
+// @grant        GM.getTab
+// @grant        GM.saveTab
+// @noframes
+// @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-rakuraku-pickup-label.user.js
+// @downloadURL  https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-rakuraku-pickup-label.user.js
+// ==/UserScript==
+
+(() => {
+  'use strict';
+  // 通常のヤマト集荷・営業所持込・クリックポスト・発送待ちまとめとは別の補助。
+  // 読み取るのは表示された注文表と取引画面の項目だけ。通信APIや発送・申込ボタンの自動操作なし。
+  const KEY = 'rakurakuPickupTabV1', TTL = 3 * 60 * 60 * 1000, CAP = 150;
+  const ORIGIN = 'https://mercari-shops.com';
+  const oneLine = s => String(s ?? '').replace(/[\u0000-\u001f\u007f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+/g, ' ').trim();
+  const norm = s => oneLine(s).normalize('NFKC').replace(/\s/g, '');
+  const disp = s => String(s).replace(/^(\d{4})(\d{4})(\d{4})$/, '$1-$2-$3');
+  const delay = ms => new Promise(ok => setTimeout(ok, ms));
+  const unique = a => Array.from(new Set(a));
+  function getRoute(url) {
+    try {
+      const u = new URL(url, ORIGIN);
+      const m = u.pathname.match(/^\/seller\/shops\/([A-Za-z0-9_-]+)\/orders(?:\/((?:order_[A-Za-z0-9_-]+|[A-Za-z0-9]{22}))(?:\/shippings\/([A-Za-z0-9_-]+))?)?\/?$/);
+      if (u.origin !== ORIGIN || u.username || u.password || !m) return null;
+      return {shop:m[1], order:m[2] ? 'order_'+m[2].replace(/^order_/,'') : '', shipping:m[3] || '', path:u.pathname};
+    } catch { return null; }
+  }
+  function scope(url) {
+    const u = new URL(url);
+    for (const key of [...u.searchParams.keys()]) {
+      if (/^(?:after|before|cursor|page|pageNumber|pageToken|startCursor|endCursor|offset)$/i.test(key)) u.searchParams.delete(key);
+    }
+    // 公式SPAは同じ一覧への遷移で、経路と同値のshopIdを後から追加することがある。
+    const r=getRoute(u.href), shops=u.searchParams.getAll('shopId');
+    if (r && shops.length===1 && shops[0]===r.shop) u.searchParams.delete('shopId');
+    u.searchParams.sort();
+    return u.origin + u.pathname + u.search;
+  }
+  function eligible(status, method, stage) {
+    const a = norm(status), m = norm(method), b = norm(stage);
+    if (a !== '発送待ち') return {why: /支払|入金/.test(a) ? '支払い待ち' : '発送待ち以外・状態不明'};
+    if (/ネコポス/.test(m)) return {why:'ネコポス'};
+    if (!/^らくらくメルカリ便(?:(?:\(?匿名配送\)?|\(?宅急便(?:コンパクト)?\)?|[・:]))*$/.test(m)) return {why:'別配送・混在・不明'};
+    if (/^(?:配送手続き待ち|発送手続き待ち|配送手続き前|未手続き|未発送|発送前)$/.test(b)) return {mode:'new'};
+    if (/^(?:配送手続き中|発送手続き中|集荷依頼済み?|集荷申込済み?|集荷待ち|集荷予定)$/.test(b)) return {mode:'check'};
+    return {why:'発送済み・一部発送・状態不明'};
+  }
+  function rawNo(value) {
+    const n = String(value).normalize('NFKC').trim();
+    if (!/^(?:\d{12}|\d{4}(?:[-‐‑−ー ]\d{4}){2})$/.test(n)) return '';
+    const d = n.replace(/\D/g,'');
+    return /^(\d)\1{11}$/.test(d) ? '' : d;
+  }
+  const NO_LABEL = /^(?:(?:ヤマト運輸|ヤマト|お問い合(?:わ)?せ)?(?:の)?送り状番号|伝票番号[（(]送り状番号[）)])[:：]?\s*$/;
+  function labelledNo(text) {
+    const s = oneLine(text).normalize('NFKC');
+    const hit = s.match(/^(.{5,24}?)\s*[:：]?\s*(\d[\d‐‑−ー -]*)$/);
+    return hit && NO_LABEL.test(norm(hit[1])) ? rawNo(hit[2]) : '';
+  }
+  const mayPrint = s => {
+    const t = oneLine(s);
+    return !!t && !/^(?:[-―ー…]+|(?:合計)?数量[:：]?\s*\d+|未取得|要確認|未設定|匿名配送|非表示|注文商品|商品名|購入者|ニックネーム|氏名|不明)$/.test(t)
+      && !/(?:〒\s*\d|https?:\/\/|[\w.+-]+@[\w.-]+\.|(?:^|\D)0\d{1,4}[-ー ]\d{1,4}[-ー ]\d{4}(?:$|\D)|[.…]{2,}$|…$)/.test(t);
+  };
+  function productMeta(text) {
+    const parts=norm(text).split('/');
+    return parts.every(s=>/^(?:\((?:商品点数|商品数|合計数量|数量):?\d{1,5}(?:個|点|件)?\)|(?:商品点数|商品数|合計数量|数量):?\d{1,5}(?:個|点|件)?)$/.test(s));
+  }
+  const productText = s => mayPrint(s) && !productMeta(s) &&
+    !/^(?:商品画像|画像|画像を表示|詳細|商品一覧|商品点数|商品数|合計数量|数量|注文内容)$/.test(norm(s));
+  function cleanNick(text) {
+    const lines = String(text).split(/\r?\n/).map(oneLine).filter(Boolean);
+    if (lines.length !== 1 || lines[0].length > 48 || /[（(].*[）)]|氏名|購入者名|^[\-—]+$/.test(lines[0])) return '';
+    return mayPrint(lines[0]) ? lines[0] : '';
+  }
+  function shorten(t) {
+    return oneLine(t).replace(/^(?:【(?:新品・?未開封(?:[／/・]宅急便コンパクト(?:配送)?)?|宅急便コンパクト(?:配送)?)】\s*)+/, '')
+      .replace(/^(?:Mellojoy|メロジョイ)\s*/i,'').trim() || oneLine(t);
+  }
+  function itemData(text, hints = []) {
+    const lines = String(text).split(/\r?\n/).map(oneLine).filter(Boolean);
+    const total = lines.join(' ').normalize('NFKC').match(/合計数量\s*:\s*(\d{1,5})(?!\d)/);
+    const qty = total ? Number(total[1]) : 0;
+    let names = lines.map(t => t.replace(/(?:[\s　]+)?[¥￥][\d,]+(?:\s*[(（]?税込[)）]?)?(?:\s*[×x]\s*\d+)?\s*$/,'').replace(/^[\d,]+\s*円(?:\s*[×x]\s*\d+)?$/,'').replace(/\s*(?:合計)?数量\s*[:：]\s*[\d０-９]+\s*(?:個|点)?\s*$/, '').trim())
+       .filter(t => productText(t) && !/^(?:[¥￥]|[×x]?\s*[\d,]+\s*(?:円|点|個|件)?$|数量|合計|商品画像|注文内容|商品管理コード|管理番号|他\s*\d+\s*点|ほか\s*\d+|内訳|詳細を見る)/.test(t));
+    const safeHints = unique(hints.map(oneLine).filter(productText));
+    if (!names.length) {
+      if (safeHints.length) names = safeHints;
+    }
+    const items = unique(names.map(shorten));
+    const product = items.filter(productText).join(' ／ ');
+    const multi = qty > 1 || items.length > 1 || /ほか|他\s*\d+|[×x]\s*[2-9]/.test(lines.join(' '));
+    return {product: product.length <= 192 ? product : '', qty, multi};
+  }
+  function readState(shop, state, now=Date.now()) {
+    if (!state || state.shop !== shop || !Array.isArray(state.rows) || !Array.isArray(state.labels) ||
+        !(now >= state.at && now - state.at < TTL)) return null;
+    if (!state.rows.every(r=>{const p=getRoute(r.path);return p && p.shop===shop && p.order===r.id && !p.shipping;})) return null;
+    return state;
+  }
+  function grid(index,start=1) {
+    if (!Number.isInteger(start) || start<1 || start>40 || !Number.isInteger(index) || index<0) throw Error('開始位置は1〜40の整数です');
+    const pos = index + start - 1;
+    return {page:Math.floor(pos/40), col:pos%4, row:Math.floor(pos%40/4)};
+  }
+  function duplicate(labels, id, shipping, no) {
+    if (!rawNo(no)) return '公式の送り状番号12桁が必要です。';
+    if (labels.some(l => l.no === no)) return 'この送り状番号はすでに登録されています。二重登録はできません。';
+    if (shipping && labels.some(l => l.id === id && l.shipping === shipping)) return 'この配送手続きは登録済みです。番号が変わった場合は旧ラベルを外してください。';
+    return '';
+  }
+  // 画面の見える要素以外、メッセージ・入力欄・サイドバー・他の補助パネルは参照しない。
+  const SKIP = 'aside, nav, footer, script, style, textarea, input, [hidden], [inert], [aria-hidden="true"], [contenteditable], [role="log"], [role="textbox"], [data-testid*="message" i], [class*="message" i], [class*="comment" i], #fc-shops-clickpost, #ms-shipping-fullscreen, #mss-print-root';
+  function visible(el) {
+    if (!el?.isConnected || el.closest(SKIP)) return false;
+    if (el.checkVisibility) return el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+    return !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+  }
+  const textOf = el => el ? oneLine(el.innerText || '') : '';
+  const all = (q, root=document) => [...root.querySelectorAll(q)];
+  const here = () => getRoute(location.href);
+  function tableSnapshot() {
+    const route=here();
+    if (!route || route.order) return null;
+    const names = ['注文番号','ステータス','購入者','注文商品','発送状況','配送方法'];
+    const tables = all('table').filter(visible).map(table => {
+      const heads = all('thead th',table).map(x=>norm(textOf(x)));
+      return {table, heads};
+    }).filter(o => names.every(t => o.heads.filter(h => h===t).length===1));
+    if (tables.length!==1) return null;
+    const {table,heads}=tables[0];
+    if (table.closest('[aria-busy="true"]')) return null;
+    const rows=[];
+    let unresolved=0;
+    for(const tr of all('tbody tr',table).filter(visible)) {
+      const td = title => tr.cells[heads.indexOf(title)];
+      if (!td('配送方法')) continue;
+      const link=td('注文番号').querySelector('a[href]');
+      const p=link && getRoute(link.href);
+      const displayed=textOf(link);
+      const explicit=/^(?:order_[A-Za-z0-9_-]+|[A-Za-z0-9]{22})$/.test(displayed);
+      if (!p || p.shop!==route.shop || !p.order || p.shipping ||
+          (explicit && 'order_'+displayed.replace(/^order_/,'')!==p.order)) {
+        unresolved++;rows.push({id:p?.shop===route.shop?p.order:'',why:'注文リンクを確認できません'});continue;
+      }
+      const status = textOf(td('ステータス')), stage = textOf(td('発送状況')), method = textOf(td('配送方法'));
+      const result=eligible(status,method,stage);
+      const rec={id:p.order,path:p.path,...result,proof:[status,stage,method].map(norm).join('|')};
+      if (!rec.why) {
+        const item=td('注文商品');
+        const hints=all('img[alt],a[href*="/products/"]',item).filter(visible).map(x=>x.alt || textOf(x));
+        Object.assign(rec, itemData(item.innerText,hints), {nick:cleanNick(td('購入者').innerText)});
+      }
+      rows.push(rec);
+    }
+    if (!rows.length) return null;
+    const nav = dir => all('button[aria-label="'+dir+' page"]').filter(visible);
+    const prev=nav('Previous'), next=nav('Next');
+    if (prev.length > 1 || next.length > 1) throw Error('複数のページ操作があります。基本情報タブだけを表示してください。');
+    return {rows, prev:prev[0], next:next[0], ids:JSON.stringify(unique(rows.map(r=>r.id).filter(Boolean)).sort()), unresolved, sign:JSON.stringify(rows)};
+  }
+  const off = b => !b || b.disabled || b.getAttribute('aria-disabled')==='true';
+  function collectPages(pages) {
+    const byId=new Map(), excluded={};
+    const add = why => excluded[why]=(excluded[why]||0)+1;
+    let dup=0;
+    for(const page of pages) for(const row of page) {
+      if (!row.id) {add(row.why); continue;}
+      const old=byId.get(row.id);
+      if (!old) {byId.set(row.id,row);continue;}
+      dup++;
+      if (JSON.stringify(row)!==JSON.stringify(old)) byId.set(row.id,{id:row.id,why:'同じ注文の内容が不一致'});
+    }
+    const rows=[];
+    for(const row of byId.values()) {
+      if (row.why) add(row.why);
+      else { const {proof,...safe}=row; rows.push(safe); }
+    }
+    return {rows,excluded,dup};
+  }
+
+  const FIELD_ACTIONS='button,[role="button"],input,select,textarea,[role="menu"],[role="menuitem"],svg';
+  function fieldTokens(el) {
+    if (!visible(el) || el.closest(FIELD_ACTIONS)) return [];
+    const out=[];
+    function walk(node,depth) {
+      if(depth>7 || out.length>100) return;
+      for(const child of node.childNodes) {
+        if(child.nodeType===3) {const t=oneLine(child.nodeValue);if(t) out.push(t);}
+        else if(child.nodeType===1 && visible(child) && !child.closest(FIELD_ACTIONS)) walk(child,depth+1);
+      }
+    }
+    walk(el,0);
+    return out;
+  }
+  function displayOrderId(text) {
+    const s=oneLine(text);
+    return /^(?:order_[A-Za-z0-9_-]{6,}|[A-Za-z0-9]{22})$/.test(s) ? 'order_'+s.replace(/^order_/,'') : '';
+  }
+  function orderEvidence(fields, expected) {
+    const ids=[];
+    let unreadable=false;
+    if(!expected) return {proven:false,issue:''};
+    for(const el of fields) {
+      if (!el.matches('p,span,dt,th,td,div,label,strong,b') || el.closest(FIELD_ACTIONS)) continue;
+      const t=textOf(el);
+      if (!/^\s*注文番号/.test(t)) continue;
+      const tokens=fieldTokens(el);
+      if (tokens.length===1 && /^注文番号[:：]?$/.test(norm(tokens[0]))) {
+        // 公式画面は「注文番号」の隣が値PとCopyボタンを含むDIV。値だけを完全一致で検証。
+        const box=el.nextElementSibling;
+        if(!box && el.parentElement && /^注文番号[:：]?$/.test(norm(textOf(el.parentElement)))) continue;
+        const value=fieldTokens(box);
+        if(value.length===1) {
+          const id=displayOrderId(value[0]);
+          if (id) ids.push(id); else unreadable=true;
+        } else {
+          ids.push(...value.map(displayOrderId).filter(Boolean));unreadable=true;
+        }
+      } else if (tokens.length===1 && !el.children.length) {
+        const inline=t.match(/^\s*注文番号\s*[:：]?\s*(\S+)\s*$/);
+        if (inline) {
+          const id=displayOrderId(inline[1]);
+          if (id) ids.push(id);
+        }
+      }
+    }
+    if(ids.some(s=>s!==expected)) return {proven:false,issue:'画面と注文番号が不一致'};
+    if(unreadable) return {proven:false,issue:'公式の注文番号を確認できません'};
+    return {proven:ids.length>0,issue:''};
+  }
+  function detailProduct(root) {
+    const titles=[];
+    let unknown=false;
+    for(const li of all('li',root).filter(visible)) {
+      const own=q=>all(q,li).filter(el=>el.closest('li')===li && visible(el) && !el.closest(FIELD_ACTIONS));
+      const pics=own('img[alt]').filter(x=>productText(x.getAttribute('alt')));
+      const ps=own('p');
+      if(!pics.length || !ps.some(x=>/^(?:数量|個数)[:：]?\s*\d/.test(oneLine(textOf(x)).normalize('NFKC')))) continue;
+      const matches=unique(ps.map(textOf).filter(t=>productText(t) &&
+        pics.some(x=>oneLine(x.getAttribute('alt'))===t)));
+      if(matches.length!==1) unknown=true;
+      else titles.push(matches[0]);
+    }
+    const names=unique(titles);
+    if (unknown || names.length>1) return {name:'',ambiguous:true};
+    const name=names[0] ? shorten(names[0]) : '';
+    return {name:productText(name) && name.length<=192 ? name : '',ambiguous:false};
+  }
+  // 予約番号、受付番号、QR番号や単なる12桁は候補にしない。番号が別行の場合も同一フィールド内だけ。
+  function detailFacts() {
+    const root=document.querySelector('main:not([hidden])')||document.body;
+    const fields=all('dt,dd,th,td,div,p,span,strong,h1,h2,h3,h4,h5,li,label,button,a,small,b,[role="button"]',root)
+      .filter(el=>el.childElementCount<5 && el.textContent.length<135 && visible(el));
+    const numbers = [], issues = [], order=orderEvidence(fields,here()?.order);
+    const product=order.proven ? detailProduct(root) : {name:'',ambiguous:false};
+    if(order.issue) issues.push(order.issue);
+    let ymt = false, pickup = false, step = null, rank = 0, slot = false, cancelled = false;
+    const choose = (r, el, help) => { if (r>rank) {rank=r;step={el,help};} };
+    for (const el of fields) {
+      const t=textOf(el), n=norm(t);
+      if (!t) continue;
+      if (/^(?:ヤマト運輸)?(?:営業所|コンビニ|PUDO)(?:持込|へ持ち込み|での発送|で発送)(?:用|済|の2次元コード)/.test(n) || /^(?:持込用|持ち込み用|コンビニ発送用|営業所用)(?:の)?(?:QR|2次元|二次元)コード/.test(n)) issues.push('持込用コードの画面');
+      const direct=labelledNo(t);
+      if (direct) numbers.push(direct);
+      else if (NO_LABEL.test(n)) {
+        const next=el.nextElementSibling;
+        if (next && visible(next)) {
+          const d=rawNo(textOf(next));
+          if (d) numbers.push(d);
+          else if (/\d/.test(norm(textOf(next)))) issues.push('番号欄が複数または不明');
+        }
+      } else if (/^(?:ヤマト運輸)?送り状番号[:：]?\d/.test(n) && !el.children.length) issues.push('番号欄の形式が不明');
+      if (/^(?:らくらくメルカリ便|ヤマト運輸の集荷サービスを利用して発送|ヤマト運輸の集荷サービス|集荷用情報)/.test(n)) ymt = true;
+      if (/^(?:集荷(?:依頼|申込|申し込み|受付)(?:が|を)?(?:完了|済|受け付|受付|を?キャンセル|しました)|集荷予定(?:日|日時|時間)|集荷待ち|集荷依頼を取り消す|集荷のキャンセル|集荷をキャンセルする)/.test(n)) pickup = true;
+      if (/^(?:支払い待ち|入金待ち|キャンセル済み?|キャンセル完了|発送済み?|発送完了|一部発送済み?|配送中|配送済み?|配達済み?|配達完了|取引完了|取引中止|集荷済み?|集荷完了|受取済み?|返品済み?)$/.test(n)
+          || /^(?:集荷|集荷依頼|注文|取引)(?:が|を)?キャンセル(?:済|完了|しました|され)/.test(n)) cancelled=true;
+      if (/^(?:ゆうゆうメルカリ便|クールメルカリ便|メルカリBiz配送|ネコポス)(?:$|[（(:])/.test(n)) issues.push('集荷対象外の配送方法');
+      if (/^選択した商品の配送手続きをする$/.test(n)) choose(1,el,'商品・数量を確認し、公式の「選択した商品の配送手続きをする」を押してください。');
+      else if (/^配送手続き中の商品$/.test(n)) choose(2,el,'手続き中の商品を開き、依頼済みでないか確認してください。');
+      else if (/^(?:ヤマト運輸の)?集荷サービスを利用して発送$/.test(n)) choose(3,el,'公式画面で「ヤマト運輸の集荷サービスを利用して発送」を選んでください。');
+      else if (/^(?:集荷希望日|希望時間帯|集荷希望時間帯|商品サイズ|商品のサイズ)$/.test(n)) choose(4,el,'今回の荷物に合うサイズ・集荷希望日・時間帯を選んでください。ネコポスは対象外です。');
+      else if (/^(?:ヤマト運輸[へに])?(?:集荷を依頼する|集荷依頼をする|集荷を申し込む|集荷依頼する)$/.test(n)) {
+        choose(5,el,'サイズ・日時・内容を確認し、公式画面で集荷を申し込んでください。');
+        slot = true;
+      }
+    }
+    const options=all('select',root).filter(visible);
+    for(const sel of options) if (norm(sel.selectedOptions?.[0]?.textContent).startsWith('ネコポス')) issues.push('ネコポスは集荷不可');
+    if (cancelled) issues.push('支払い・配送・取消状態を要確認');
+    const marked=unique(numbers);
+    if (marked.length>1) issues.push('異なる送り状番号が複数あります。1荷物の配送手続き画面へ');
+    const clear = issues.length===0 && marked.length===1;
+    return {no:clear ? marked[0] : '', issues:unique(issues), step:step, pickup, ymt, slot, options, product};
+  }
+  // 画面のラベルと対応したネイティブ選択欄が2つともあるときだけ。サイズは一切コピーしない。
+  function dateFields(options) {
+    const found={date:[],time:[]};
+    for (const sel of options) {
+      if (sel.disabled || sel.multiple || sel.closest('dialog,[role=dialog]')) continue;
+      const tags=[sel.getAttribute('aria-label'),...[...(sel.labels||[])].map(l=>l.textContent.replace(sel.textContent,''))];
+      const previous=sel.previousElementSibling;
+      if (previous && visible(previous)) tags.push(textOf(previous));
+      const names=tags.map(norm).map(t=>t.replace(/[:*必須]+$/g,''));
+      if (names.some(t=>/^(?:集荷希望日|集荷希望日付)$/.test(t))) found.date.push(sel);
+      if (names.some(t=>/^(?:希望時間帯|集荷希望時間帯|集荷時間帯)$/.test(t))) found.time.push(sel);
+    }
+    if (found.date.length!==1 || found.time.length!==1 || found.date[0]===found.time[0]) return null;
+    const date=found.date[0], time=found.time[0];
+    if (date.form!==time.form) return null;
+    return {date,time};
+  }
+  const dayKey = () => new Intl.DateTimeFormat('ja-JP', {timeZone:'Asia/Tokyo',dateStyle:'short'}).format(new Date());
+  function slotSnapshot(pair) {
+    if (!pair) return null;
+    const pick = sel => sel.selectedOptions[0] && !sel.selectedOptions[0].disabled && sel.value ?
+      oneLine(sel.selectedOptions[0].textContent) : '';
+    const date=pick(pair.date), time=pick(pair.time);
+    return date && time && /\d/.test(norm(date)) && /午前|午後|時|\d+:|指定なし/.test(norm(time)) && !/選択|未指定|選ん/.test(date+time)
+      ? {date,time,day:dayKey()} : null;
+  }
+  function chosenOption(sel,label) {
+    const opts=[...sel.options].filter(o=>!o.disabled && !o.parentElement?.disabled && o.value && oneLine(o.textContent)===label);
+    return opts.length===1 ? opts[0] : null;
+  }
+  function setField(sel,opt) {
+    if (sel.value===opt.value) return;
+    const set=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set;
+    set.call(sel,opt.value);
+    sel.dispatchEvent(new Event('input',{bubbles:true}));
+    sel.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  const tabReady=()=> typeof GM!=='undefined' && typeof GM.getTab==='function' && typeof GM.saveTab==='function';
+  async function boot() {
+    if (window!==window.top || location.origin!==ORIGIN || document.getElementById('rakuraku-tab-40')) return;
+    let session=null, store={}, busy=false, scanning=null, folded=true, info='', panel=null, pollTimer=0;
+    let routeKey='', activeTabOK=tabReady(), manualNo='', draft=null, review='', printView=null;
+    const host=document.createElement('div');
+    host.id='rakuraku-tab-40'; host.style.cssText='position:fixed;z-index:2147483624;right:18px;bottom:86px;display:block;max-width:calc(100vw - 20px);';
+    const shadow=host.attachShadow({mode:'closed'});
+    const node=(tag,txt,cl,parent=panel)=>{
+      const n=document.createElement(tag);
+      if (txt!==undefined && txt!==null) n.textContent=txt;
+      if(cl) n.className=cl;
+      parent?.append(n);return n;
+    };
+    const css=node('style',CSS,null,shadow);
+    const frame=node('div','','',shadow);
+    frame.setAttribute('lang','ja');
+    document.body.append(host);
+    try { if (activeTabOK) store=await GM.getTab() || {}; } catch {activeTabOK=false;}
+    const get = id => session?.rows.find(a=>a.id===id);
+    const act = () => get(here()?.order);
+    const pending = () => session?.rows.filter(r=>!r.done && !r.skip) || [];
+    const latest = () => session && readState(here()?.shop,session);
+    async function save() {
+      if(!activeTabOK) throw Error('このタブの保存機能を利用できません。Tampermonkeyで開き直してください。');
+      if(session) { session.at=Date.now();store[KEY]=session; } else delete store[KEY];
+      try { await GM.saveTab(store); }
+      catch {
+        try {store=await GM.getTab()||{};session=readState(here()?.shop,store[KEY]);}
+        catch {session=null; activeTabOK=false;}
+        render();throw Error('タブへの保存ができなかったため、次の注文へは移動していません。');
+      }
+    }
+    function alertUser(s) {
+      info=s;
+      const note=frame.querySelector('.notice');
+      if(note) {note.textContent=s;note.hidden=!s;}
+    }
+    function button(txt,fn,cl='',parent=panel) {
+      const b=node('button',txt,cl,parent); b.type='button';
+      b.addEventListener('click', async e=>{
+        if (!e.isTrusted || b.disabled || (busy && !b.classList.contains('stop'))) return;
+        if (b.classList.contains('stop')) {fn();return;}
+        if (!here() || (session && !latest())) {
+          session=null;draft=null;info='作業期限または店舗が変わりました。もう一度一覧から読み込んでください。';render();return;
+        }
+        busy=true;
+        try {await fn();}
+        catch (err) {alertUser(err?.message||'公式画面で状態を再確認してください。');}
+        finally {busy=false;}
+      });
+      return b;
+    }
+    function field(label,value,root,props={}) {
+      const l=node('label','','field',root);node('span',label,'',l);
+      const f=node('input',null,'',l);f.type='text';f.autocomplete='off';f.spellcheck=false;f.value=value;
+      for(const [k,v] of Object.entries(props)) f.setAttribute(k,v);
+      return f;
+    }
+    function check(label,root) {
+      const l=node('label','','check',root);
+      const f=node('input',null,'',l);f.type='checkbox';node('span',label,'',l);return f;
+    }
+    function revokePreview() {
+      if (printView && !printView.closed) try { printView.close(); } catch {}
+      printView=null;
+    }
+    function progress(s) {
+      const t=frame.querySelector('.progress');
+      if(t) t.textContent=s;
+    }
+    async function readPages(allPages) {
+      const h=here();
+      if (!h || h.order) throw Error('注文一覧の基本情報タブで実行してください。');
+      if (!tableSnapshot()) throw Error('基本情報の注文表が見つかりません。表示後に再試行してください。');
+      if(session?.rows.length && !confirm('今の作業リストと登録ラベルを置き換えます。未印刷分も消えます。読み直しますか？')) return;
+      const startScope=scope(location.href), control={stop:false};
+      const pages=[];
+      scanning=control;info='';render();
+      function checkActive() {
+        if (scanning!==control || control.stop) throw Error('読込を中止しました。新しいリストには置き換えていません。');
+        if (here()?.shop!==h.shop || here()?.order || scope(location.href)!==startScope) throw Error('画面・絞り込みが変わったため中止しました。基本情報から再実行してください。');
+      }
+      async function settle(before,dir='') {
+        let last='', stableSince=0;
+        const until=performance.now()+24000;
+        while(performance.now()<until) {
+          checkActive();
+          const snap=tableSnapshot();
+          // 遷移中は前後ボタンが一時的に両方無効になる。新しい注文集合と逆方向の操作復帰が両方必要。
+          const reverse=dir==='next' ? 'prev' : 'next';
+          const moved=!before || (snap?.ids!==before && snap?.ids!=='[]' && !off(snap?.[reverse]));
+          const usable=!allPages || !snap?.unresolved && snap?.ids!=='[]';
+          if (snap && moved && usable && (!allPages || before || !snap.prev || !snap.next || !off(snap.prev) || !off(snap.next))) {
+            const sig=snap.sign+off(snap.next)+off(snap.prev);
+            const t=performance.now();
+            if (sig!==last) {last=sig;stableSince=t;}
+            else if (t-stableSince>=(before?520:300)) return snap;
+          } else {last='';stableSince=0;}
+          await delay(155);
+        }
+        throw Error((before?'ページ移動を確認できません。':'一覧の注文リンクやページ状態を確認できません。')+
+          '全件として扱わず、中止しました。公式の一覧に戻り、「このページのみ」で確認できます。');
+      }
+      async function move(snap,dir) {
+        checkActive();
+        const now=tableSnapshot();
+        if(!now || now.sign!==snap.sign || off(now[dir]) || (now[dir].form && now[dir].type!=='button')) throw Error('一覧が変更されました。安全のため初めからやり直してください。');
+        // 唯一自動で押す公式ボタン。Next / Previous page のみ。
+        now[dir].click();
+        return settle(snap.ids,dir);
+      }
+      try {
+        let snap=await settle(''), reachedFirst=false, complete=false;
+        if(allPages) {
+          if(!snap.prev && !snap.next) throw Error('ページ送りが見つかりません。絞り込みを確認し「このページのみ」を選んでください。');
+          if (!snap.prev || !snap.next) throw Error('先頭・末尾を確認できません。「このページのみ」で確認できます。');
+          const back=new Set();
+          while(!off(snap.prev)) {
+            if(back.has(snap.ids)||back.size>=CAP) throw Error('先頭ページを確認できません。読込を中止しました。');
+            back.add(snap.ids);progress('先頭に移動中 '+back.size+'…');
+            snap=await move(snap,'prev');
+          }
+          reachedFirst=!!snap.prev && off(snap.prev);
+        }
+        const seen=new Set();
+        while(true) {
+          if(seen.has(snap.ids) || pages.length>=CAP) throw Error('ページの循環または上限に達したため中止しました。絞り込みを変更してください。');
+          if (allPages && (snap.unresolved || snap.ids==='[]' || !snap.next || !snap.prev || (pages.length>0 && off(snap.prev)))) throw Error('ページ位置を確認できません。一覧の自動切替が終わってから再試行してください。');
+          seen.add(snap.ids);pages.push(snap.rows);
+          progress(pages.length+'ページ読込済み…');
+          if(!allPages || off(snap.next)) break;
+          snap=await move(snap,'next');
+        }
+        checkActive();
+        complete=!!(allPages&&reachedFirst&&snap.next&&off(snap.next));
+        if(allPages && !complete) throw Error('最終ページを確認できません。');
+        const data=collectPages(pages);
+        const count=pages.reduce((n,p)=>n+p.length,0);
+        revokePreview();
+        session={...data,shop:h.shop,at:Date.now(),pages:pages.length,count,complete,list:location.pathname+location.search,
+          labels:[],position:1,slot:null,focus:'',last:'',sample:false};
+        await save();
+        info=data.dup?'重複した注文行が'+data.dup+'件あります。注文ごとに照合してください。':'';
+      } catch(e) { info=e.message; }
+      finally {scanning=null;render();}
+    }
+    async function go(row) {
+      if(!row || !latest() || row!==get(row.id)) throw Error('リストを再確認してください。');
+      const p=getRoute(row.path);
+      if(!p || p.shop!==here().shop || p.order!==row.id || p.shipping) throw Error('注文リンクが不一致です。');
+      session.focus=row.id;await save();
+      if (here()?.shop!==session.shop) return;
+      location.assign(p.path);
+    }
+    async function toList() {
+      const list=getRoute(session.list);
+      if(!list || list.shop!==here()?.shop || list.order) throw Error('元の注文一覧に戻ってください。');
+      session.focus='';await save();
+      if(here()?.shop===session.shop) location.assign(session.list);
+    }
+    async function advance(from) {
+      const next=pending().find(r=>r.id!==from);
+      if(next) await go(next);
+      else {session.focus='';await save();review='labels';render();}
+    }
+    async function useSlot(id, path) {
+      const inScope=()=>here()?.path===path && act()?.id===id && session.slot?.day===dayKey();
+      if(!inScope()) throw Error('今日の希望日時を選び直してください。');
+      const f=detailFacts(), pair=dateFields(f.options), val=session.slot;
+      if (f.no || f.issues.length || !pair || !chosenOption(pair.date,val.date) || f.pickup) throw Error('同じ集荷希望日を選べません。公式欄で選択してください。');
+      setField(pair.date,chosenOption(pair.date,val.date));
+      await delay(350);
+      if (!inScope()) throw Error('画面が変わりました。入力はここで停止しました。');
+      const next=detailFacts(), fresh=dateFields(next.options);
+      if (!fresh || next.no || next.pickup || next.issues.length || oneLine(fresh.date.selectedOptions[0]?.textContent)!==val.date || !chosenOption(fresh.time,val.time)) throw Error('日時を両方反映できません。日付と時間帯を公式欄で再確認してください。');
+      setField(fresh.time,chosenOption(fresh.time,val.time));
+      await delay(230);
+      const last=detailFacts(), check=slotSnapshot(dateFields(last.options));
+      if (!inScope() || !check || check.date!==val.date || check.time!==val.time) throw Error('日時を反映できません。公式欄から選んでください。');
+      alertUser('希望日時を入力しました。商品サイズと日時を確認し、申込は公式ボタンで行ってください。');
+    }
+    function fallbackNumber() {
+      const sel=window.getSelection();
+      if (!sel || sel.rangeCount!==1 || sel.isCollapsed) return null;
+      const range=sel.getRangeAt(0), box=range.commonAncestorContainer;
+      const el=box.nodeType===1 ? box : box.parentElement;
+      if (!el || !visible(el) || el.getRootNode()!==document || !el.closest('main,body') || el.closest('article[role="log"],form [contenteditable],textarea,button,a[href]') || el.textContent.length>150 || sel.toString().length>64) return null;
+      const value=labelledNo(sel.toString());
+      if (!value || labelledNo(el.innerText)!==value) return null;
+      const before=range.startContainer.textContent?.[range.startOffset-1] || '';
+      const after=range.endContainer.textContent?.[range.endOffset] || '';
+      if (/\d/.test(norm(before+after))) return null;
+      return {value, range:range.cloneRange(),el};
+    }
+    function currentNum(f) {
+      if (f.issues.length) return '';
+      if (f.no) return f.no;
+      if (manualNo && manualNo.el.isConnected && visible(manualNo.el) && labelledNo(manualNo.range.toString())===manualNo.value) return manualNo.value;
+      return '';
+    }
+    function statusOf(row) {
+      if (row.skip) return '保留';
+      if (row.done) return '登録済';
+      if (session.labels.some(l=>l.id===row.id)) return '残り確認';
+      return row.mode==='check'?'手続き中':'未確認';
+    }
+    function actionsFor(row, area) {
+      const path=here().path;
+      const hint=node('div','','hint',area);
+      const jump=button('公式の該当箇所へ',()=>{
+        const el=detailFacts().step?.el;
+        if (el && visible(el)) el.scrollIntoView({behavior:'smooth',block:'center'});
+        else alertUser('該当する見出しを確認できません。公式画面をご確認ください。');
+      },'sub',area);
+      const slotBar=node('div','','actions',area);
+      const remember=button('この集荷日時を覚える',async()=>{
+        const f=detailFacts(), copy=slotSnapshot(dateFields(f.options));
+        if (f.no || f.issues.length || f.pickup || !copy || act()?.id!==row.id) throw Error('公式の集荷日・時間帯を両方選んでください。');
+        session.slot=copy;await save();alertUser('このタブのみ：'+copy.date+' / '+copy.time+'。サイズは引き継ぎません。');refresh();
+      },'sub',slotBar);
+      const reuse=button('前回の日時を反映',()=>useSlot(row.id,path),'sub',slotBar);
+      const line=node('div','','slip',area);
+      const readSelect=button('選んだ「送り状番号＋数字」を読む',()=>{
+        const f=detailFacts();
+        if(f.no || f.issues.length) throw Error('公式欄を再確認してください。');
+        const val=fallbackNumber() || selected;
+        if(!val || !val.el.isConnected || !visible(val.el) || labelledNo(val.range.toString())!==val.value) throw Error('取引画面で「送り状番号」と12桁を一緒に範囲選択してください。受付番号では登録できません。');
+        manualNo=val;refresh();
+      },'sub',area);
+      // Shadow DOM 内のボタンにフォーカスが移る前に、本人が公式番号を範囲選択した時だけ読む。
+      let selected=null;
+      readSelect.addEventListener('pointerdown',e=>{ if(e.isTrusted) selected=fallbackNumber(); });
+      const edit=node('div','','fields',area);
+      const entry=get(row.id);
+      const same=draft?.id===row.id && draft.path===path;
+      let editedProduct=!!(same && draft.productEdited);
+      const productOf = f => {
+        if(f.issues.length || f.product.ambiguous || session.labels.some(l=>l.id===row.id) ||
+            (here()?.shipping && entry.multi)) return '';
+        return f.product.name || (productText(entry.product) ? entry.product : '');
+      };
+      const prod=field('今回の荷物の商品',editedProduct ? draft.product : '',edit,{maxlength:'192',placeholder:'商品名を確認して入力'});
+      const nick=field('ニックネーム',same ? draft.nick : entry.nick,edit,{maxlength:'48',placeholder:'本名・氏名を入れない'});
+      const note=node('div','','fine',area);
+      note.textContent=(entry.qty?'注文合計 '+entry.qty+'点。':'')+'同じ注文を分けるときは、今回の荷物の中身だけに修正してください。';
+      const verifyPickup=check('公式画面を開き、持込用ではなく集荷依頼が完了していると確認しました',area);
+      const ok=check('集荷の申込済み・未引渡し、公式の送り状番号・商品・ニックネームを照合しました',area);
+      const more=check('この注文には別の荷物もある（1枚登録してこの注文を続ける）',area);
+      let live='', lastKey='';
+      const add=button('登録して次へ',async()=>{
+        const now=here(), f=detailFacts(), no=currentNum(f);
+        if(!latest() || !now || now.path!==path || act()!==row || row.done || !ok.checked ||
+           !no || no!==live || f.issues.length || f.slot || (!f.pickup && !verifyPickup.checked)) {
+          ok.checked=false;refresh();throw Error('画面・番号が変わりました。再度照合してください。');
+        }
+        if(!editedProduct && productOf(f)!==prod.value) {
+          ok.checked=false;refresh();throw Error('公式の商品表示が変わりました。再度照合してください。');
+        }
+        const product=oneLine(prod.value), nickname=oneLine(nick.value), history=session.labels.filter(a=>a.id===row.id);
+        if (!productText(product) || !mayPrint(nickname)) throw Error('商品とニックネームを確認してください。本名・連絡先は入れないでください。');
+        const conflict=duplicate(session.labels,row.id,now.shipping,no);
+        if (conflict) throw Error(conflict);
+        if (history.length && (!now.shipping || history.some(l=>!l.shipping))) throw Error('分割時は個別の配送手続き画面から1荷物ずつ確認してください。');
+        if (more.checked && !now.shipping) throw Error('分割時は個別の配送手続き画面で登録してください。');
+        if(!fitsText(product, nickname)) throw Error('商品名またはニックネームが長く、枠に入りません。区別できる短い表記に直してください。');
+        revokePreview();session.labels.push({id:row.id,shipping:now.shipping,no,product,nick:nickname,printed:false});
+        row.done=!more.checked;row.skip=false;row.nick=nickname;
+        if(more.checked) row.product='';
+        draft=null;manualNo='';info='';await save();
+        if(more.checked) {
+          info='登録しました。次の荷物は個別の配送手続き画面で照合してください。';
+          review='';render();
+        } else await advance(row.id);
+      },'primary',area);
+      for(const x of [prod,nick]) x.addEventListener('input',()=>{
+        if (x===prod) editedProduct=true;
+        draft={id:row.id,path,product:prod.value,productEdited:editedProduct,nick:nick.value};ok.checked=false;refresh();
+      });
+      more.addEventListener('change',()=>{ok.checked=false;refresh();});
+      ok.addEventListener('change',refresh);verifyPickup.addEventListener('change',refresh);
+      function refresh() {
+        if(!area.isConnected || here()?.path!==path || act()!==row) return;
+        const f=detailFacts(), no=currentNum(f);
+        if(!editedProduct) {
+          const value=productOf(f);
+          if(prod.value!==value) {prod.value=value;ok.checked=false;}
+        }
+        const slotPair=dateFields(f.options), conflict=no ? duplicate(session.labels,row.id,here().shipping,no) : '';
+        const key=[no,conflict,...f.issues,f.slot,f.pickup].join(':');
+        if(lastKey!==key) {ok.checked=false;verifyPickup.checked=false;lastKey=key;}
+        live=no;
+        const registered=session.labels.some(l=>l.id===row.id && l.no===no);
+        const blocked=!!(f.issues.length || !no || conflict || f.slot);
+        const prior=(row.mode==='check' || row.done || registered || session.labels.some(l=>l.id===row.id));
+        const help=prior?'手続き中または登録済み。二重に申し込まず、公式画面で状況を確認してください。':(f.step?.help||'商品・数量 → 集荷サービス → サイズ・希望日時 → 公式画面で集荷依頼。');
+        hint.textContent=f.issues.length ? f.issues.join(' ／ ') : no && !conflict && !blocked ?
+          (f.pickup ? '公式の送り状番号を検出。荷物との対応を確認してください。':'番号だけでは申込済みの証明になりません。集荷依頼済みの場合のみ照合してください。') : help;
+        hint.classList.toggle('warn',prior||!!f.issues.length);
+        jump.hidden=!f.step || !!f.issues.length || !!no;
+        const slotOK=slotPair && !prior && !f.pickup && !f.issues.length && !no;
+        slotBar.hidden=!slotOK;remember.disabled=!slotSnapshot(slotPair);
+        reuse.hidden=!slotOK || !session.slot || session.slot.day!==dayKey();
+        if(!reuse.hidden) reuse.textContent=session.slot.date+' '+session.slot.time+' を反映';
+        line.textContent=f.issues.length ? '登録保留' : no ? '送り状番号 '+disp(no) : '送り状番号　未取得';
+        readSelect.hidden=!!no || !!f.issues.length;
+        line.classList.toggle('ready',!!no&&!conflict&&!blocked);
+        note.textContent=conflict || (entry.qty ? '注文合計 '+entry.qty+'点。' : '')+(entry.multi||more.checked?'複数・分割ならこの荷物の中身と個数だけに直してください。':'商品サイズ・数量は荷物と照合してください。');
+        verifyPickup.parentElement.hidden=blocked || f.pickup;ok.disabled=blocked || (!f.pickup && !verifyPickup.checked);
+        add.textContent=more.checked?'この1枚を登録して続ける':pending().length>1?'登録して次へ':'登録してラベル確認へ';
+        add.disabled=ok.disabled || !ok.checked || !productText(prod.value) || !mayPrint(nick.value);
+      }
+      refresh();pollTimer=setInterval(()=>{if(!document.hidden) refresh();},900);
+    }
+    function stats() {
+      const bar=node('div','','stats');
+      for (const [name,num] of [['候補',session.rows.length],['未確認',pending().length],['保留',session.rows.filter(a=>a.skip).length],['ラベル',session.labels.length]]) {
+        const item=node('div',null,'',bar);node('b',String(num),'',item);node('span',name,'',item);
+      }
+    }
+    function queueList() {
+      const summary=node('div','','fine');
+      summary.textContent=(session.complete?'現在の絞り込み・全':'表示中の')+session.pages+'ページ / '+session.count+'行。'+
+        (Object.entries(session.excluded).map(([k,n])=>k+' '+n+'件').join('・')||'対象外なし')+(session.dup?' ／ 重複行 '+session.dup:'');
+      node('div','対象はらくらく便の発送待ち。サイズ・集荷可否は取引ごとに確認してください。','hint');
+      if(pending().length) button('未確認の先頭を開く →',()=>go(pending()[0]),'primary');
+      const list=node('div','','orders');
+      session.rows.forEach((row,i)=>{
+        const card=node('div','','order',list);
+        const head=node('div','','between',card);
+        node('b',String(i+1).padStart(2,'0')+'　'+(row.nick||'ニックネーム要確認'),'title',head);
+        node('span',statusOf(row),row.mode==='check'||row.skip?'badge warning':'badge',head);
+        node('div',productText(row.product)?row.product:'取引画面で商品名を確認','product',card);
+        const controls=node('div','','between',card);node('span','注文 …'+row.id.slice(-7)+(row.qty?' ／ '+row.qty+'点':''),'fine',controls);
+        button('注文を開く',()=>go(row),'sub',controls);
+      });
+    }
+    function labelList() {
+      const draftLabels=session.labels, n=draftLabels.length;
+      if(!n) {node('div','照合した荷物はまだありません。公式画面で集荷の依頼後、送り状番号と商品を登録してください。','hint');return;}
+      const group=node('div','','fields');
+      const pos=field('印刷開始位置（1〜40）',session.position,group,{type:'number',min:'1',max:'40',step:'1'});
+      const reprint=check('印刷済みも含める',group);
+      const hint=node('div','','fine');
+      const sel = () => draftLabels.filter(l=>reprint.checked || !l.printed);
+      const preview=button('印刷プレビュー',async()=>{
+        const start=Number(pos.value);grid(0,start);
+        const labels=sel();
+        if(!labels.length) throw Error('未印刷のラベルがありません。');
+        if(!latest() || !labels.every(l=>rawNo(l.no) && productText(l.product) && mayPrint(l.nick)) || unique(labels.map(a=>a.no)).length!==labels.length) throw Error('番号または内容を再確認してください。');
+        revokePreview();
+        printView=previewWindow(labels,start);
+        session.position=start;
+        session.last=labels.map(l=>l.no);await save();render();
+      },'primary');
+      function counts(){
+        const current=sel(), start=Number(pos.value);
+        const valid=Number.isInteger(start) && start>0 && start<=40;
+        preview.disabled=!valid||!current.length;
+        hint.textContent=valid?'左上から右へ。'+current.length+'枚 ／ A4 '+Math.ceil((current.length?current.length+start-1:0)/40)+'ページ。未確認・保留の未登録分は印刷しません。':'開始位置を1〜40で指定してください。';
+      }
+      pos.addEventListener('input',counts);reprint.addEventListener('change',counts);counts();
+      if (session.last?.length) button('前回プレビュー分を印刷済みにする',async()=>{
+        if (!confirm('実際に印刷できた場合のみOKを押してください。'+session.last.length+'枚を印刷済みにします。')) return;
+        session.labels.forEach(l=>{if(session.last.includes(l.no)) l.printed=true;});session.last='';await save();render();
+      },'sub');
+      const cards=node('div','','orders');
+      draftLabels.forEach((l,i)=>{
+        const wrap=node('div','','order',cards);
+        const top=node('div','','between',wrap);
+        node('b',String(i+1)+'. '+disp(l.no),'title',top);node('span',l.printed?'印刷済':'未印刷','badge',top);
+        node('div',l.product,'product',wrap);node('div',l.nick+'　／ 注文 …'+l.id.slice(-7),'fine',wrap);
+        const buttons=node('div','','actions',wrap);
+        button('公式で確認',()=>go(get(l.id)),'sub',buttons);
+        button('ラベルを外す',async()=>{
+          if(!confirm('このラベルをリストから外します。公式の集荷依頼はキャンセルされません。')) return;
+          revokePreview();session.labels.splice(i,1);session.last='';
+          const row=get(l.id);row.done=false;row.skip=true;row.mode='check';await save();render();
+        },'sub',buttons);
+      });
+    }
+    function render() {
+      clearInterval(pollTimer);pollTimer=0;
+      frame.replaceChildren();panel=frame;
+      const p=here();
+      if(!p || (p.order && !session)) return;
+      if(folded && !scanning) {
+        const op=button('らくらく集荷・40面'+(session?'　'+session.labels.length+'枚':''),()=>{folded=false;render();},'fab');
+        op.setAttribute('aria-label','らくらく集荷・40面を開く');return;
+      }
+      panel=node('section','','panel',frame);
+      const top=node('div','','top');
+      node('b','らくらく集荷　/　40面','',top);
+      if (!scanning) button('閉じる',()=>{folded=true;render();},'close',top);
+      const body=node('div','','body');panel=body;
+      const note=node('div',info,'notice');note.setAttribute('role','status');note.hidden=!info;
+      if (!activeTabOK) {node('p','Tampermonkeyのタブ保存を利用できません。Tampermonkeyで有効にし直してください。','warn');return;}
+      if (scanning) {
+        node('div','一覧を確認中。読み込みが終わるまでタブや絞り込みを変えないでください。','progress');
+        button('読込を中止',()=>{if(scanning) scanning.stop=true;},'stop');return;
+      }
+      if(!session) {
+        node('h3','集荷する注文をまとめる');
+        node('div','「基本情報」で発送待ちを表示し、不要な絞り込みを外してください。表示中の条件で、先頭から最後まで順に確認します。','hint');
+        node('div','① らくらく便の候補を抽出\n② 1件ずつ公式画面で集荷を依頼\n③ 送り状番号を照合して一括印刷','guide');
+        button('全ページを読み込む',()=>readPages(true),'primary');
+        button('このページのみ',()=>readPages(false),'sub');
+        node('div','1ページだけの場合やページ送りを確認できない場合は「このページのみ」。','fine');
+      } else {
+        stats();
+        const current=act();
+        const tabs=node('div','','tabs');
+        if(current) button('今の注文',()=>{review='';info='';render();},!review?'selected':'',tabs);
+        button('候補一覧',()=>{review='list';info='';render();},review==='list'||(!current&&!review)?'selected':'',tabs);
+        button('ラベル確認',()=>{review='labels';info='';render();},review==='labels'?'selected':'',tabs);
+        if(review==='labels') labelList();
+        else if(current && !review) {
+          const index=session.rows.indexOf(current);
+          node('b',(index+1)+' / '+session.rows.length+'　注文 …'+current.id.slice(-7)+'　'+statusOf(current),'title');
+          if(!current.done) {
+            actionsFor(current,panel);
+            const controls=node('div','','actions');
+            button('保留して次へ',async()=>{
+              if (act()!==current) return;
+              current.skip=true;draft=null;await save();await advance(current.id);
+            },'sub',controls);
+            if(session.labels.some(l=>l.id===current.id)) button('この注文の全荷物を登録済み',async()=>{
+              if(!confirm('この注文に未登録の荷物がないことを確認しましたか？')) return;
+              current.done=true;current.skip=false;await save();await advance(current.id);
+            },'sub',controls);
+          } else {
+            node('div','この注文のラベルは登録済みです。再申込しないでください。','hint');
+            if(pending().length) button('未確認の先頭へ',()=>go(pending()[0]),'primary');
+          }
+        } else {
+          if(p.order && !current) node('div','リストにない注文です。ここでは番号を取得しません。','warn');
+          queueList();
+        }
+        const foot=node('div','','actions');
+        if(p.order) button('注文一覧に戻る',toList,'sub',foot);
+        else button('全ページを読み直す',()=>readPages(true),'sub',foot);
+        button('作業を終了',async()=>{
+          if (!confirm('このタブの作業リストとラベルを消去します。公式の申込や注文は変更しません。')) return;
+          revokePreview();session=null;draft=null;review='';info='';await save();render();
+        },'sub',foot);
+      }
+      node('div','申込確定・発送通知は操作しません。引き渡し前に発送通知をしないでください。このタブだけで保持します。','fine');
+    }
+    async function track() {
+      const p=here(), key=p ? p.shop+'/'+p.order+'/'+p.shipping : '-';
+      if(routeKey===key) {
+        if(session && !latest() && !busy) {
+          revokePreview();session=null;info='作業期限が切れました。一覧から読み直してください。';manualNo='';draft=null;
+          try {await save();} catch{}render();
+        }
+        return;
+      }
+      if(scanning) scanning.stop=true;
+      routeKey=key;manualNo='';info='';review='';
+      const previous=session;
+      session=p ? readState(p.shop,store[KEY]) : null;
+      if(!session || previous?.shop!==session?.shop || draft?.id!==p?.order || draft?.path!==p?.path) draft=null;
+      if(!session) revokePreview();
+      folded=!session || (!!p?.order && !act());
+      if(session && act() && session.focus && p.order!==session.focus) info='表示中の注文に合わせています。番号を照合してください。';
+      render();
+    }
+    await track();
+    setInterval(track,460);
+    addEventListener('pageshow',async e=>{
+      if(!e.persisted || !activeTabOK) return;
+      try {store=await GM.getTab()||{};} catch {activeTabOK=false;store={};}
+      routeKey='';session=null;draft=null;manualNo='';await track();
+    });
+  }
+
+  const CSS = [
+    ':host{all:initial!important;position:fixed!important;z-index:2147483624!important;right:18px!important;bottom:82px!important;max-width:calc(100vw - 24px)!important;color-scheme:light!important}',
+    '*{box-sizing:border-box} [hidden]{display:none!important} .panel,.fab{box-shadow:0 8px 36px #06173045} .panel{font:13px/1.55 "Yu Gothic UI","Meiryo","Noto Sans CJK JP",sans-serif;width:min(377px,calc(100vw - 24px));background:#fff;color:#182637;border:1px solid #dde4ec;border-radius:16px;overflow:hidden}',
+    'button,input{font:inherit;color:#203349} button{cursor:pointer;min-height:34px;border-radius:8px;border:1px solid #d6e0e7;background:white;padding:6px 10px;font-weight:600}button:hover:not(:disabled){background:#edf4f7}button:focus-visible,input:focus-visible{outline:3px solid #efab39;outline-offset:2px}button:disabled{opacity:.5;cursor:default}',
+    '.fab,.primary{border:none;color:#fff;background:#086d60}.fab{border-radius:24px;padding:12px 17px;font:700 14px/1.4 "Yu Gothic UI",Meiryo,sans-serif}.primary{width:100%;padding:11px;font-size:14px}.fab:hover:not(:disabled),.primary:hover:not(:disabled){background:#05584d}',
+    '.top,.between,.actions,.tabs,.stats{display:flex;align-items:center;gap:6px}.top,.between{justify-content:space-between}.top{padding:11px 15px;background:#132e40;color:#fff;font-size:15px}.close{background:#ffffff0e;color:#fff;border:1px solid #ffffff35;font-size:12px;min-height:30px}.close:hover:not(:disabled){background:#ffffff26}',
+    '.body{padding:14px;display:grid;gap:11px;max-height:min(76vh,calc(100dvh - 160px));overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;scrollbar-width:thin}.body>*{min-width:0}.actions{flex-wrap:wrap}.sub{min-height:30px;font-size:12px}h3{font-size:17px;margin:0}.guide{font-weight:600;white-space:pre-line;line-height:2}',
+    '.stats>div{display:grid;flex:1;text-align:center;border-right:1px solid #e3e9ec}.stats>div:last-child{border:none}.stats b{font-size:19px;font-variant-numeric:tabular-nums}.stats span,.fine{font-size:11.5px;color:#526270}.tabs{background:#f0f4f6;border-radius:9px;padding:3px}.tabs button{flex:1;border:none;background:transparent;font-size:12px}.tabs .selected{color:#075f56;background:white;box-shadow:0 1px 4px #223c5422}',
+    '.hint,.notice,.warn,.progress{background:#edf6f8;padding:10px 12px;border-radius:9px}.notice,.warn{background:#fff3d9;color:#7a4104}.title{font-size:13px}.badge{white-space:nowrap;font-size:11px;background:#e9f6ef;color:#076655;padding:2px 7px;border-radius:5px}.warning{background:#fff3d9;color:#814708}.orders{max-height:37vh;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}.order{border-bottom:1px solid #e0e6ec;padding:10px 3px;display:grid;gap:5px}.product{font-size:13px}.slip{font-variant-numeric:tabular-nums;font-size:16px;background:#f2f4f7;font-weight:700;text-align:center;padding:9px;border-radius:8px}.ready{color:#065d50;background:#e5f6ee}.fields{display:grid;gap:8px}.field span{display:block;font-size:12px;font-weight:bold;margin-bottom:3px}.field input{background:white;padding:7px 8px;width:100%;border:1px solid #c2cfd8;border-radius:7px}.check{display:flex;gap:7px;align-items:flex-start;font-size:12px}.check input{flex:none;width:17px;height:17px;margin:2px 0;accent-color:#086d60}',
+  ].join('\n');
+
+  // 既存の40面用紙: A4、4列×10行、余白なし。紙端とスリットから内側の安全域に印字。
+  const LABEL_CSS=[
+    '@page{size:A4 portrait;margin:0} *{box-sizing:border-box} html,body{margin:0;padding:0;background:#edf1f4;color:#111;font-family:"Yu Gothic UI","Meiryo","Noto Sans CJK JP",sans-serif}',
+    '.bar{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:center;gap:20px;background:#163448;color:white;font-size:14px;padding:13px}.bar button{background:#fff;border:none;border-radius:8px;padding:10px 16px;color:#113040;font-weight:bold;cursor:pointer}',
+    '.sheet{position:relative;background:#fff;width:210mm;height:296.85mm;margin:8mm auto;break-after:page;box-shadow:0 4px 20px #25375433}.sheet:last-child{break-after:auto}',
+    '.face{position:absolute;width:52.5mm;height:29.7mm;display:grid;grid-template-rows:5.5mm 8.7mm 5.9mm;align-content:center;justify-content:center;align-items:center;justify-items:center;row-gap:.45mm;outline:1px dashed #dde4e8;outline-offset:-1px;padding:0 4.4mm;text-align:center}',
+    '.way{font-family:Consolas,"Liberation Mono",monospace;font-size:13.6pt;font-weight:700;white-space:nowrap;letter-spacing:-.25pt;line-height:1.1}',
+    '.name,.who{width:43.5mm;overflow-wrap:anywhere;word-break:break-all;line-height:1.16;white-space:normal}.name{font-weight:700;font-size:10pt;line-break:strict;word-break:normal;text-wrap:balance}.name span{display:inline-block;white-space:nowrap}.who{font-size:9pt;text-wrap:balance}',
+    '@media print{html,body{width:210mm;background:white}.bar{display:none}.sheet{margin:0;box-shadow:none}.face{outline:none}}'
+  ].join('\n');
+  function setTextFit(el, from, to, maxH) {
+    for(let f=from;f>=to;f-=.5) {
+      el.style.fontSize=f+'pt';
+      if (el.getBoundingClientRect().height<=maxH*96/25.4 && el.scrollWidth<=el.clientWidth+1) return true;
+    }
+    return false;
+  }
+  function createFace(doc,wrap,item) {
+    const el=doc.createElement('div');el.className='face';wrap.append(el);
+    function part(cl,t) {const x=doc.createElement('div');x.className=cl;x.textContent=t;el.append(x);return x;}
+    const way=part('way',disp(item.no)), name=part('name',item.product), who=part('who',item.nick);
+    // 商品名とサイズの語を優先して折り返す。単独の「ズ」や「ル」だけを次行にしない。
+    const tokens=item.product.split(/\s+/);
+    if(tokens.length>1) {
+      name.replaceChildren();
+      tokens.forEach((word,i)=>{
+        if(i) name.append(' ');
+        if([...word].length>12) {name.append(word);return;}
+        const part=doc.createElement('span');part.textContent=word;name.append(part);
+      });
+    }
+    let nameFits=setTextFit(name,10,7.5,8.7);
+    if (!nameFits) {name.textContent=item.product;nameFits=setTextFit(name,10,7.5,8.7);}
+    const ok=nameFits && setTextFit(who,9,7,5.9) &&
+      way.getBoundingClientRect().width<44*96/25.4 && el.scrollHeight<=el.clientHeight+1;
+    return {el,ok};
+  }
+  function fitsText(product, nick) {
+    const host=document.createElement('div');
+    host.style.cssText='visibility:hidden;position:fixed;left:-5000px;top:0;pointer-events:none;';
+    const shadow=host.attachShadow({mode:'closed'}), style=document.createElement('style');
+    style.textContent=LABEL_CSS.replace(/@page\{[^}]+\}/g,'')+'\n.face{font-family:"Yu Gothic UI",Meiryo,"Noto Sans CJK JP",sans-serif;}';
+    shadow.append(style);document.body.append(host);
+    try{return createFace(document,shadow,{product,nick,no:'000012345678'}).ok;}
+    finally{host.remove();}
+  }
+  function previewWindow(labels,start) {
+    const win=window.open('about:blank','_blank');
+    if (!win) throw Error('印刷プレビューを開けませんでした。ポップアップの許可を確認してください。');
+    win.opener=null;
+    const doc=win.document;doc.title='らくらく集荷・照合ラベル';doc.documentElement.lang='ja';
+    const style=doc.createElement('style');style.textContent=LABEL_CSS;doc.head.append(style);
+    const bar=doc.createElement('div');bar.className='bar';
+    const count=grid(labels.length-1,start).page+1;
+    bar.textContent='照合用 '+labels.length+'枚 ／ '+count+'ページ　 A4 縦・倍率100%・余白なし・ヘッダーとフッターなし';
+    const print=doc.createElement('button');print.textContent='印刷する';bar.append(print);doc.body.append(bar);
+    const sheets=[];
+    for(let i=0;i<count;i++) {
+      const s=doc.createElement('div');s.className='sheet';sheets.push(s);doc.body.append(s);
+    }
+    for (const [index,item] of labels.entries()) {
+      const {page,col,row}=grid(index,start);
+      const {el,ok}=createFace(doc,sheets[page],item);
+      el.style.left=col*52.5+'mm';el.style.top=row*29.7+'mm';
+      if(!ok){win.close();throw Error((index+1)+'枚目が枠に収まりません。商品名などを短くしてください。');}
+    }
+    print.addEventListener('click',e=>{if(e.isTrusted) win.print();});
+    return win;
+  }
+  boot().catch(()=>{console.warn('らくらく集荷：初期化できません。注文一覧から開き直してください。');});
+})();
