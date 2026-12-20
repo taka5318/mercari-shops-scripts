@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         クリックポスト ラベル A4上部2枚印刷
 // @namespace    taka5318.clickpost
-// @version      1.1.0
+// @version      1.1.1
 // @description  クリックポストのラベル画面に「A4上部に2枚印刷」ボタンを追加します。左右に別々のラベルを選んで印刷できます。ダウンロード不要です。
 // @match        https://clickpost.jp/labels/label/*
 // @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/clickpost-label-2up.user.js
@@ -11,7 +11,7 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  const CURRENT = '1.1.0';
+  const CURRENT = '1.1.1';
   const PRINT_LABEL = 'A4上部に2枚印刷 v' + CURRENT;
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/clickpost-label-2up.user.js';
   const KEY = { left: 'cp2up.left', right: 'cp2up.right' };
@@ -20,12 +20,49 @@
   // 現在のラベル番号（URL /labels/label/<番号>）
   const m0 = location.pathname.match(/\/labels\/label\/([^/?#]+)/);
   const currentId = m0 ? decodeURIComponent(m0[1]) : null;
-  const labelUrl = (id) => 'https://clickpost.jp/labels/label/' + encodeURIComponent(id);
 
-  const getSet = (side) => { try { return localStorage.getItem(KEY[side]) || null; } catch (_) { return null; } };
-  const putSet = (side, id) => {
-    try { id ? localStorage.setItem(KEY[side], id) : localStorage.removeItem(KEY[side]); }
-    catch (e) { alert('保存に失敗しました: ' + e.message); }
+  // ---------- この画面のラベルPDF ----------
+  // 番号を指定しても「最後に開いたラベル」が返る可能性がある（v1.1.0で左右が同じになった）ため、
+  // 番号から後で取り直さず、画面を開いた直後に取得したPDFを使い続ける。
+  let pagePdf = null;
+  function getPagePdf() {
+    if (!pagePdf) {
+      pagePdf = fetchPagePdf();
+      pagePdf.catch(() => { pagePdf = null; }); // 失敗したら次のクリックで取り直す
+    }
+    return pagePdf;
+  }
+  async function fetchPagePdf() {
+    const name = 'この画面のラベル（' + (currentId || '番号不明') + '）';
+    const res = await fetch(location.href, { credentials: 'include' });
+    if (!res.ok) throw new Error(name + 'の取得に失敗しました: HTTP ' + res.status);
+    const type = res.headers.get('content-type') || '';
+    if (!type.includes('pdf')) throw new Error(name + 'がPDFではありません（ログイン切れの可能性）');
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  // ---------- 左右のセット（localStorage に {id, pdf(base64)} で保存） ----------
+  const toB64 = (u8) => {
+    let t = '';
+    for (let i = 0; i < u8.length; i += 0x8000) t += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(t);
+  };
+  const fromB64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+  // 戻り値: 未セット=null / 旧形式など使えないデータ={invalid:true} / セット済み={id, pdf}
+  const getSet = (side) => {
+    let raw = null;
+    try { raw = localStorage.getItem(KEY[side]); } catch (_) {}
+    if (!raw) return null;
+    try {
+      const v = JSON.parse(raw);
+      if (v && typeof v.id === 'string' && typeof v.pdf === 'string' && v.pdf) return v;
+    } catch (_) {}
+    return { invalid: true };
+  };
+  const clearSet = (side) => {
+    try { localStorage.removeItem(KEY[side]); }
+    catch (e) { alert('クリアに失敗しました: ' + e.message); }
     refresh();
   };
   const short = (id) => (id.length > 8 ? '…' + id.slice(-6) : id);
@@ -50,7 +87,7 @@
     txt[side] = document.createElement('span');
     const clr = mkBtn('クリア', clrCss);
     clr.title = SIDE_JA[side] + 'のセットを解除';
-    clr.onclick = () => putSet(side, null);
+    clr.onclick = () => clearSet(side);
     line[side].append(txt[side], clr);
     status.appendChild(line[side]);
   }
@@ -68,15 +105,44 @@
   box.append(ubtn, status, setRow, btn);
   document.body.appendChild(box);
 
-  function setSide(side) {
+  let saving = false;
+  async function setSide(side) {
+    if (saving) return;
     if (!currentId) { alert('この画面のURLからラベル番号を取得できませんでした。'); return; }
-    putSet(side, currentId);
+    const b = side === 'left' ? lbtn : rbtn;
+    const label = b.textContent;
+    saving = true;
+    lbtn.disabled = rbtn.disabled = btn.disabled = true;
+    b.textContent = '保存中…';
+    try {
+      const data = JSON.stringify({ id: currentId, pdf: toB64(await getPagePdf()) });
+      try {
+        localStorage.setItem(KEY[side], data);
+      } catch (e) {
+        const full = e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED';
+        throw new Error(full
+          ? 'ブラウザの保存容量が足りません（このラベルは約' + Math.ceil(data.length / 1024) + 'KB）。左右の「クリア」を押してから、もう一度セットしてください。'
+          : e.message);
+      }
+    } catch (e) {
+      alert(SIDE_JA[side] + 'へのセットに失敗しました。今回のラベルは保存されていません。\n' + e.message);
+    } finally {
+      saving = false;
+      lbtn.disabled = rbtn.disabled = btn.disabled = false;
+      b.textContent = label;
+      refresh();
+    }
   }
 
   function refresh() {
     for (const side of ['left', 'right']) {
-      const id = getSet(side);
-      if (id) {
+      const set = getSet(side);
+      if (set && set.invalid) {
+        txt[side].textContent = SIDE_JA[side] + ': もう一度セットしてください';
+        txt[side].title = '以前のバージョンで保存したデータのため使えません';
+        txt[side].style.color = '#c62828';
+      } else if (set) {
+        const id = set.id;
         txt[side].textContent = SIDE_JA[side] + ': ' + short(id) + (id === currentId ? '（この画面）' : '');
         txt[side].title = id;
         txt[side].style.color = '#222';
@@ -85,12 +151,13 @@
         txt[side].title = '';
         txt[side].style.color = '#888';
       }
-      line[side].lastChild.style.visibility = id ? 'visible' : 'hidden';
+      line[side].lastChild.style.visibility = set ? 'visible' : 'hidden';
     }
   }
   refresh();
+  getPagePdf(); // 別のラベルを開く前に、この画面のPDFを確保しておく
   // 別タブでセットした場合も表示を更新
-  window.addEventListener('storage', (e) => { if (e.key === KEY.left || e.key === KEY.right) refresh(); });
+  window.addEventListener('storage', (e) => { if (e.key === null || e.key === KEY.left || e.key === KEY.right) refresh(); });
 
   // ---------- 更新確認 ----------
   ubtn.onclick = async () => {
@@ -129,16 +196,14 @@
     w.document.close();
   }
 
-  async function fetchPdf(id, sideJa) {
-    const url = id ? labelUrl(id) : location.href;
-    const res = await fetch(url, { credentials: 'include' });
-    if (!res.ok) throw new Error(sideJa + 'のラベル（' + (id || '現在の画面') + '）の取得に失敗しました: HTTP ' + res.status);
-    const type = res.headers.get('content-type') || '';
-    if (!type.includes('pdf')) throw new Error(sideJa + 'のラベル（' + (id || '現在の画面') + '）がPDFではありません（ログイン切れ・番号違いの可能性）');
-    return res.arrayBuffer();
-  }
-
   async function print2up() {
+    const left = getSet('left');
+    const right = getSet('right');
+    const bad = [left && left.invalid && '左', right && right.invalid && '右'].filter(Boolean);
+    if (bad.length) {
+      alert(bad.join('と') + 'のセットは以前のバージョンで保存されたもので、印刷に使えません。\nラベル画面を開いてセットし直すか、「クリア」を押してください。');
+      return;
+    }
     btn.disabled = true; btn.textContent = '準備中…';
     // ポップアップブロック対策: await より前（クリック直後）に同期的にウィンドウを開く
     const pw = window.open('', '_blank');
@@ -149,9 +214,9 @@
     }
     try {
       // 片方未セットなら現在のラベルで補う（両方未セットなら現在のラベル2枚）
-      const leftId = getSet('left') || currentId;
-      const rightId = getSet('right') || currentId;
-      const onlyCurrent = leftId === currentId && rightId === currentId;
+      const leftId = left ? left.id : currentId;
+      const rightId = right ? right.id : currentId;
+      const onlyCurrent = !left && !right;
 
       // 1) 現在のラベルだけを使う場合で、画面内にラベル画像があればそれを使う
       if (onlyCurrent) {
@@ -163,9 +228,11 @@
         }
       }
 
-      // 2) PDFラベル: 左右それぞれ取得（同じ番号なら1回だけ取得）
-      const leftBuf = await fetchPdf(leftId, '左');
-      const rightBuf = rightId === leftId ? leftBuf : await fetchPdf(rightId, '右');
+      // 2) PDFラベル: セット済みは保存したPDF、未セット側はこの画面のPDFを使う
+      const page = left && right ? null : await getPagePdf();
+      // 描画時にバッファがworkerへ移るため、この画面のPDFは毎回コピーを渡す
+      const leftBuf = (left ? fromB64(left.pdf) : page.slice()).buffer;
+      const rightBuf = onlyCurrent ? leftBuf : (right ? fromB64(right.pdf) : page.slice()).buffer;
       const info = '左: ' + (leftId || '現在の画面') + ' ／ 右: ' + (rightId || '現在の画面');
 
       const w = pw;
@@ -192,9 +259,11 @@ async function crop(buf){
   k.getContext('2d').drawImage(c,0,0,k.width,k.height,0,0,k.width,k.height);
   return k.toDataURL('image/png');
 }
-window.render=async function render(leftBuf,rightBuf){
+window.render=async function render(leftBuf,rightBuf,mustDiffer){
   const l=await crop(leftBuf);
   const r=rightBuf===leftBuf?l:await crop(rightBuf);
+  // 番号が違うのに絵柄が同じ＝取り違え。誤ったラベルを印刷しないよう止める
+  if(mustDiffer&&l===r)throw new Error('左右の番号は違いますが、ラベルの中身が同じです。印刷を中止しました。左右のラベル画面を1つずつ開き直して、セットし直してください。');
   document.getElementById('msg').remove();
   document.getElementById('row').innerHTML='<div class="cell"><img src="'+l+'"></div><div class="cell"><img src="'+r+'"></div>';
   setTimeout(()=>window.print(),400);
@@ -207,7 +276,7 @@ window.render=async function render(leftBuf,rightBuf){
       const timer = setInterval(() => {
         if (w.render) {
           clearInterval(timer);
-          w.render(leftBuf, rightBuf).catch(err => showErr('描画に失敗しました: ' + String((err && err.message) || err)));
+          w.render(leftBuf, rightBuf, leftId !== rightId).catch(err => showErr('印刷できませんでした: ' + String((err && err.message) || err)));
         }
       }, 200);
       setTimeout(() => {
