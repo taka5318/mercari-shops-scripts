@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops → クリックポスト／ヤマト
 // @namespace    fc-buppan
-// @version      1.8.28
+// @version      1.8.30
 // @description  注文画面からクリックポスト1件申込、またはヤマト（集荷：Web集荷申込／持込：PCは自宅で送り状発行C2・iPhoneはスマホで送る。PCからはQRでiPhoneへ渡すか、拡張機能でPCのまま入力）へ宛先を入力。お届け先の「次へ」・決定・登録・支払いは操作しません。
 // @match        https://mercari-shops.com/seller/shops/*
 // @match        https://clickpost.jp/*
@@ -26,7 +26,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.8.14';
+  const VERSION = '1.8.30';
   const UPDATE_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari_shops_shipping.user.js';
   const HOST_ID = 'fc-shops-clickpost';
   const PREFIX = 'fc_clickpost_transfer_';
@@ -1451,6 +1451,11 @@
     let fingerprint = '';
     let hasSeenOrder = false;
     let uncertain = false;
+    let pending = false; // 見出しだけ先に出て、宛先がまだ表示されていない
+    let seen = null; // 採用した注文の内容（読み込み途中は空）
+    let settlePrint = '';
+    let settleAt = 0;
+    let autoItem = '';
     let recipient;
     let item;
     let send;
@@ -1493,25 +1498,45 @@
     }
     function display(order) {
       const anonymous = order.anonymous && !order.address;
-      if (!uncertain && !anonymous) saveOrderSnapshot(order);
+      if (!uncertain && !pending && !anonymous) saveOrderSnapshot(order);
       recipient.textContent = anonymous ? '宛先なし（匿名配送）'
         : `〒${order.postal || '未取得'}\n${order.address || '住所未取得'}\n${order.name || '氏名未取得'} 様${order.phone ? '\n電話 ' + order.phone : ''}`;
-      setDisabled(uncertain || anonymous || !order.name || !order.postal || !order.address);
+      setDisabled(uncertain || pending || anonymous || !order.name || !order.postal || !order.address);
       mounted.report(uncertain ? '注文切替中です。読み込み後に「宛先を再読取」を押してください。'
         : anonymous ? 'この注文はらくらくメルカリ便などの匿名配送です。購入者の住所は表示されないため、自動入力は使えません。この画面の送り状・集荷の案内どおりに発送してください。'
+        : pending ? '宛先の表示を待っています。表示されると自動で読み込みます。しばらく変わらない場合は「宛先を再読取」を押してください。'
         : '宛先を確認してから自動入力ボタンを押してください。', uncertain || anonymous);
     }
+    const isBlank = order => !order.name && !order.address;
+    const isComplete = order => !!(order.name && order.postal && order.address);
     function render() {
       const order = readOrder();
       const nextKey = keyOf(order.route);
       if (!nextKey || !document.querySelector('h1')) {
         mounted?.host.remove(); mounted = null; key = ''; return;
       }
-      if (nextKey !== key || !mounted?.host.isConnected) {
-        // URLだけ・商品だけ先に更新されるSPAでも旧宛先を引き継がない。
-        uncertain = hasSeenOrder;
+      const print = printOf(order);
+      const switched = nextKey !== key;
+      const before = `${pending}/${uncertain}`;
+      let adopt = false;
+      if (switched) {
+        // URLだけ・商品だけ先に更新されるSPAでも旧宛先を引き継がない。宛先が空なら旧宛先は残っていないので、表示を待つ。
+        pending = isBlank(order) || (!hasSeenOrder && !isComplete(order));
+        uncertain = hasSeenOrder && !pending;
         hasSeenOrder = true;
-        mounted?.host.remove(); key = nextKey; fingerprint = printOf(order); lastSent = '';
+        key = nextKey; fingerprint = print; seen = order; lastSent = ''; settlePrint = '';
+      } else if (isBlank(order)) {
+        pending = true; uncertain = false; fingerprint = print; seen = order; settlePrint = '';
+      } else if (pending || (!uncertain && !seen.product && printOf({ ...order, product: '' }) === fingerprint && print !== fingerprint)) {
+        // この注文のURLのまま空から表示された宛先（または後から出た商品名）。0.5秒変わらなければ採用する。
+        if (settlePrint !== print) { settlePrint = print; settleAt = Date.now(); }
+        if (isComplete(order) && Date.now() - settleAt >= 500) {
+          adopt = true; pending = false; fingerprint = print; seen = order; settlePrint = '';
+        } else if (isComplete(order)) setTimeout(render, 520);
+      } else if (print !== fingerprint) uncertain = true;
+      if (switched || adopt || !mounted?.host.isConnected) {
+        const typed = !switched && item && item.value !== autoItem ? item.value : null; // 手で直した内容品は残す
+        mounted?.host.remove();
         let anchor = [...document.querySelectorAll('p')].find(node => node.textContent.trim() === '氏名');
         while (anchor && !anchor.querySelector?.('h2')) anchor = anchor.parentElement;
         if (!anchor || anchor === document.body || anchor.tagName === 'HTML') anchor = document.querySelector('h1');
@@ -1520,7 +1545,8 @@
         recipient = el('div', '', mounted.box, { class: 'recipient' });
         const label = el('label', '内容品・品名（全角15文字まで。商品名から大項目を自動で入れます）', mounted.box);
         item = el('input', '', label, { type: 'text', 'aria-label': '内容品', autocomplete: 'off', placeholder: '例：玩具、家電、スポーツ用品、アパレル' });
-        item.value = itemCategory(order.product);
+        autoItem = itemCategory(order.product);
+        item.value = typed ?? autoItem;
         const actions = el('div', '', mounted.box, { class: 'actions' });
         // carrier：'clickpost' か、ヤマトの 'pickup'（集荷）／'dropoff'（持込）／'spsend'（PCでスマホで送る。拡張機能が必要）
         const sendTo = carrier => async () => {
@@ -1581,7 +1607,8 @@
             const fresh = readOrder();
             if (keyOf(fresh.route) !== key) { render(); return; }
             if (uncertain && !window.confirm('現在表示中の氏名・住所が、この注文の宛先であることを確認しましたか？')) return;
-            fingerprint = printOf(fresh); uncertain = false; display(fresh);
+            fingerprint = printOf(fresh); seen = fresh; uncertain = false; pending = !isComplete(fresh); settlePrint = ''; display(fresh);
+            if (pending && !fresh.anonymous) mounted.report('氏名・住所をまだ読み取れません。画面に宛先が表示されているか確認してください。', true);
           } catch (error) { mounted.report('再読取できませんでした: ' + error.message, true); }
         });
         el('p', 'クリックポスト：郵便番号・住所・氏名・敬称「様」・内容品を入力します。「次へ」・支払い・発送通知は操作しません。', mounted.box, { class: 'note' });
@@ -1591,7 +1618,7 @@
           : 'ヤマト集荷：「Webで集荷申し込み」（ドライバーが自宅へ集荷）。ヤマト持込：「自宅で送り状発行（C2）」（カラー印刷して営業所・コンビニへ。宅急便コンパクト不可）。スマホで送る（PCで入力）：PC用の拡張機能でsp-sendだけスマホとして開き、PCで入力します（ヤマトの公式の対応環境ではありません）。スマホで送る（iPhoneへQR）：QRコードでこの注文をiPhoneに開きます。お届け先を入力するだけで、決定・登録・申込・支払いは操作しません。', mounted.box, { class: 'note' });
         el('p', '引き継ぎの有効期限は10分です。宛先は入力時に削除し、期限切れデータは次回起動時にも削除します。', mounted.box, { class: 'note' });
         display(order);
-        if (handoff !== null) {
+        if (handoff !== null && !pending) {
           // PCのQRコードから開いた：内容品を入れ、「ヤマト持込（スマホで送る）」を目立たせる（押すのは本人）
           if (handoff) item.value = handoff;
           handoff = null;
@@ -1602,8 +1629,9 @@
             mounted.host.scrollIntoView?.({ block: 'center' });
           }
         }
-      } else if (printOf(order) !== fingerprint) {
-        uncertain = true; setDisabled(true);
+      } else if (before !== `${pending}/${uncertain}`) {
+        if (pending) { display(order); return; }
+        setDisabled(true);
         mounted.report('注文の表示が変わりました。「宛先を再読取」で確認してください。', true);
       }
     }
@@ -2244,15 +2272,28 @@
   }
   function yamatoPageInfo() {
     const text = document.body ? document.body.innerText : '';
-    const uke = text.match(/受付番号\s*[:：]?\s*(\d{10})/);
+    const uke = text.match(/受付番号\s*[:：]?\s*(\d{10})(?![\w-])/);
     const zip = (text.indexOf('お届け先') >= 0 ? text.slice(text.indexOf('お届け先')) : text).match(/〒\s*(\d{3})-(\d{4})/);
     const destIdx = text.indexOf('お届け先');
     const scope = destIdx >= 0 ? text.slice(destIdx) : text;
     const nameM = [...scope.matchAll(/([^\s\n]+(?:[\s　][^\s\n]+)?)\s*さま/g)].find(m => !/お客|ご依頼主|お客様/.test(m[1]));
     const num = text.match(/\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{4}-\d{3}/);
-    const den = text.match(/(?:送り状番号|伝票番号|お問い合わせ送り状No\.?|送り状No\.?)\s*[:：]?\s*(\d{4}-\d{4}-\d{4}|\d{12})/)
-      || text.match(/(\d{4}-\d{4}-\d{4})(?!-\d)/);
     const lines = text.split('\n').map(t => t.trim()).filter(Boolean);
+    // 欄名がある12桁を優先。長いコードの一部や別の番号を伝票として扱わない。
+    const labels = /(?:^|\s)(?:お問い合わせ|お問合せ)?(?:送り状番号|伝票番号|送り状No\.?|追跡番号)\s*[:：]?\s*(\d{4}-\d{4}-\d{4}|\d{12})(?![\w-])/gi;
+    const candidates = [...text.matchAll(labels)].map(m => m[1]);
+    // 欄名のない従来形式は単独行かつ文脈を限定し、複数候補なら印字しない。
+    if (!candidates.length) {
+      const bare = lines.filter(line => /^\d{4}-\d{4}-\d{4}$/.test(line));
+      if (bare.length === 1) {
+        const i = lines.indexOf(bare[0]);
+        const prev = lines[i - 1] || '';
+        if (!i || /^(?:荷物詳細|受付番号\s*[:：]?\s*\d{10})$/.test(prev) ||
+            (/^\d{10}$/.test(prev) && /^受付番号\s*[:：]?$/.test(lines[i - 2] || ''))) candidates.push(bare[0]);
+      }
+    }
+    const distinct = new Set(candidates.map(n => n.replace(/-/g, '')));
+    const denpyo = distinct.size === 1 ? candidates[0] : '';
     const zipIdx = lines.findIndex(t => /^〒\s*\d{3}-\d{4}/.test(t));
     let address = '';
     if (zipIdx >= 0) {
@@ -2262,7 +2303,7 @@
         address += ' ' + lines[i];
       }
     }
-    return { uketsuke: uke ? uke[1] : '', postal: zip ? zip[1] + zip[2] : '', name: nameM ? nameM[1] : '', number: num ? num[0] : '', denpyo: den ? den[1] : '', address };
+    return { uketsuke: uke ? uke[1] : '', postal: zip ? zip[1] + zip[2] : '', name: nameM ? nameM[1] : '', number: num ? num[0] : '', denpyo, address };
   }
   function printQrLabel(info, s) {
     let style = document.getElementById('fc-label-print-style');
@@ -2573,30 +2614,42 @@
     start.style.cssText = 'padding:9px 18px;border:none;border-radius:7px;background:#176743;color:#fff;font-weight:bold;cursor:pointer;';
     start.addEventListener('click', () => {
       saveLabelSettings(s);
-      saveBatch({ pos: s.pos, next: 0, total: rows.length, items: [], clickedAt: 0 });
+      saveBatch({ runId: newToken(), pos: s.pos, next: 0, total: rows.length, items: [], clickedAt: 0 });
       ov.remove();
       batchStep();
     });
     btns.append(cancel, start);
     box.appendChild(btns);
   }
+  // 中止・やり直し・ページ遷移後に、残ったタイマーが別の荷物を開かないようにする。
+  function batchStillCurrent(st, pageUrl) {
+    const active = batchState();
+    return !!st.runId && !!active && active.runId === st.runId &&
+      active.next === st.next && active.clickedAt === st.clickedAt && location.href === pageUrl;
+  }
   function batchStep() {
     const st = batchState();
-    if (!st) return;
+    if (!st?.runId) return;
     const rows = listRows();
     if (st.next >= st.total || st.next >= rows.length) { openBatchFinishPicker(st); return; }
     if (Date.now() - (st.clickedAt || 0) < 4000) return;
     st.clickedAt = Date.now();
     saveBatch(st);
     batchOverlay('🏷 QR収集中 ' + st.next + '/' + st.total + '件（' + Math.round(st.next / st.total * 100) + '%）…画面を操作しないでください');
-    setTimeout(() => { const r = listRows()[st.next]; if (r) r.click(); }, 400);
+    const parcel = rows[st.next];
+    const pageUrl = location.href;
+    setTimeout(() => {
+      if (batchStillCurrent(st, pageUrl) && parcel && listRows()[st.next] === parcel) parcel.click();
+    }, 400);
   }
   function batchCaptureDetail() {
     const st = batchState();
-    if (!st) return;
+    if (!st?.runId) return;
+    const pageUrl = location.href;
     batchOverlay('🏷 QR収集中 ' + st.next + '/' + st.total + '件（' + Math.round(st.next / st.total * 100) + '%）…画面を操作しないでください');
     let tries = 0;
     const attempt = () => {
+      if (!batchStillCurrent(st, pageUrl)) return;
       const cap = captureCode();
       if (!cap.src && ++tries < 6) { setTimeout(attempt, 700); return; }
       const page = yamatoPageInfo();
@@ -2616,7 +2669,9 @@
       st.clickedAt = 0;
       saveBatch(st);
       const back = [...document.querySelectorAll('a,button')].find(n => (n.textContent || '').trim().startsWith('戻る'));
-      if (back) setTimeout(() => back.click(), 300);
+      if (back) setTimeout(() => {
+        if (batchStillCurrent(st, pageUrl)) back.click();
+      }, 300);
       else batchOverlay('⚠ 「戻る」が見つかりません。一覧へ戻ってください（収集は続きます）');
     };
     setTimeout(attempt, 800);
