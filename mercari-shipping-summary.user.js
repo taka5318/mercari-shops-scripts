@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Mercari Shops 発送待ちまとめ
 // @namespace https://mercari-shops.com/
-// @version 1.10.20
+// @version 1.10.21
 // @updateURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @downloadURL https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-shipping-summary.user.js
 // @description メルカリショップスの受注一覧で、発送待ちを購入者別・お届け先別にまとめて表示します。注文一覧の表が持っている注文データから、商品名とお届け先を自動で読み取ります（足りないときはお届け先タブを一時的に開いて補います）。「全画面で見る」ボタンで、購入者・配送先・個数・配送方法の一覧を全画面で見られます。ブラウザ内だけで動き、注文データを外部に送りません。
@@ -16,7 +16,7 @@
 
 var STORE_KEY = 'ms-shipping-summary-v1';
 var PANEL_ID = 'ms-shipping-summary-panel';
-var SCRIPT_VERSION = '1.10.20';
+var SCRIPT_VERSION = '1.10.21';
 
 // 保存した注文は補足表示用。期限を付ける根拠はこの画面で確認した現在の状態だけとし、保存しない。
 var storeShop, store, legacyIds, checked, visibleIds, pageMoveAt;
@@ -980,6 +980,11 @@ var PRODUCT_CODES = [
 { kw: ['プレーン', 'スフレ'], size: 'M', code: 'PLSLM' },
 { kw: ['プレーン', 'スフレ'], size: 'S', code: 'PLSLS' },
 { kw: ['チョコ', 'スフレ'], code: 'CHSLX' },
+{ kw: ['シーソルト'], size: 'M', code: 'SSSLM' },
+{ kw: ['シーソルト'], code: 'SSSLX' },
+{ kw: ['タロ芋'], size: 'M', code: 'TRSLM' },
+{ kw: ['タロ芋'], code: 'TRSLX' },
+{ kw: ['ストロベリー'], code: 'STSLX' },
 { kw: ['いちごショートケーキ', 'スライス'], code: 'ISCSL' },
 { kw: ['いちごショートケーキ'], code: 'ISCKH' },
 { kw: ['スイート・ハート'], code: 'CKSHX' },
@@ -988,6 +993,8 @@ var PRODUCT_CODES = [
 { kw: ['極み', '鮨'], code: 'KIWSX' },
 { kw: ['ホットドリアン'], code: 'HTDRX' },
 { kw: ['ミルクパフ'], code: 'MKPFX' },
+{ kw: ['プリンクリームわん'], code: 'PRWNX' },
+{ kw: ['ストッキング'], code: 'STWNX' },
 { kw: ['クリームわん'], code: 'CRMWN' },
 { kw: ['抹茶アイス'], size: 'S', code: 'PMAIS' },
 { kw: ['抹茶アイス'], size: 'M', code: 'PMAIM' },
@@ -995,10 +1002,23 @@ var PRODUCT_CODES = [
 { kw: ['特濃牛乳アイス'], size: 'S', code: 'TNGIS' },
 { kw: ['トーストスティック'], code: 'TSSTX' },
 { kw: ['もこもこ山'], code: 'MKYMX' },
+{ kw: ['図鑑'], code: 'MRZKX' },
 { kw: ['メロイア'], code: 'MRNBX' },
 { kw: ['ミニランド'], code: 'MNLDX' },
 { kw: ['追加送料'], code: 'TSORY' },
-{ kw: ['フェイラー'], code: 'FLTBX' }
+{ kw: ['フェイラー'], code: 'FLTBX' },
+{ kw: ['誕生石'], code: 'TNJSX' },
+{ kw: ['スターウィッシュツリー'], code: 'SWTRX' },
+{ kw: ['クリームまみれ大福'], code: 'CMDFX' },
+{ kw: ['モメンドウフ'], code: 'MMDFX' },
+{ kw: ['おにぎり'], code: 'NGNGX' },
+{ kw: ['メロジョイの日'], code: 'MJNHX' },
+{ kw: ['ジンジャーブレッド'], code: 'CJGBX' },
+{ kw: ['大変身'], code: 'CEVHX' },
+{ kw: ['ハートケーキ'], code: 'BHCKX' },
+{ kw: ['あわあわ', '石鹸'], code: 'AWSKX' },
+{ kw: ['あわあわ', 'スポンジ'], code: 'AWSPX' },
+{ kw: ['マジックパウダー'], code: 'MJPDX' }
 ];
 // 未登録の種類・サイズ・セットを既知の単品と取り違えない。exact 行だけ、既知の装飾を除いて完全一致させる。
 function exactProductTitle(name) {
