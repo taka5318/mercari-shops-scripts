@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { itemsToCsv, prepareCsvImport, mergeCsvInventory, diffForSync, itemToSheetRow } = require('../inventory.user.js');
+const { itemsToCsv, prepareCsvImport, mergeCsvInventory, diffForSync, itemToSheetRow, addToItems } = require('../inventory.user.js');
 
 const date = '2026-12-13';
 const jan = '4901234567894';
@@ -75,4 +75,17 @@ test('同内容への置換は既存のIDとスプシの行を保ち、ロット
   assert.deepEqual(diffForSync(replaced, synced), { upserts: [], deletes: [] });
   const merged = mergeCsvInventory(current, [incoming[3], incoming[3]], true);
   assert.deepEqual(merged.map(row => [row.id, row.quantity]), [[10, 6]]);
+});
+
+test('Excelが残す空の行（カンマだけの行）はエラーにせず読み飛ばす', () => {
+  const preview = prepareCsvImport(itemsToCsv([item]) + ',,,,,,\r\n , ,,,,,\r\n', date);
+  assert.equal(preview.invalid, 0);
+  assert.equal(preview.entries.length, 1);
+  assert.equal(prepareCsvImport('商品名,数量\r\n,5\r\n', date).invalid, 1);
+});
+
+test('取得失敗の行に商品名とASINがそろったら、取得失敗の表示を残さない', () => {
+  const row = { ...item, name: '', asin: '', lookupStatus: 'failed', candidates: [] };
+  addToItems([row], { ...item, id: 11 });
+  assert.equal(row.lookupStatus, 'ok');
 });

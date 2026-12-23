@@ -9,7 +9,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '..', 'inventory.user.js'), 'utf8');
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture() {
+function fixture(stored = {}) {
   const requests = [];
   const writes = [];
   const context = {
@@ -17,13 +17,16 @@ function fixture() {
     URLSearchParams,
     requestAnimationFrame: () => 1,
     cancelAnimationFrame() {},
-    GM_getValue: (_key, fallback) => fallback,
+    GM_getValue: (key, fallback) => {
+      if (stored[key] instanceof Error) throw stored[key];
+      return key in stored ? stored[key] : fallback;
+    },
     GM_setValue: (key, value) => writes.push({ key, value }),
     GM_xmlhttpRequest: req => requests.push(req),
   };
   // Isolate the real queues and deferred GM callbacks from UI construction.
   const entry = 'buildUi();';
-  const hooks = 'globalThis.app = { state, queueLookup, queueHistory, clearGas, fetchAllMissing };';
+  const hooks = 'globalThis.app = { state, queueLookup, queueHistory, clearGas, fetchAllMissing, pendingSyncCount };';
   assert.equal(source.split(entry).length, 2);
   vm.runInNewContext(source.replace(entry, hooks), context);
   const app = context.app;
@@ -240,4 +243,16 @@ test('a confirmed name and ASIN stay cached when a later lookup finds nothing', 
   reply(pending('janname')[0], {});
   await settle();
   assert.deepEqual(app.state.cache['4900000000009'], { name: 'Book', asin: 'BOOK' });
+});
+
+test('unreadable inventory never turns into deletions on the spreadsheet', () => {
+  const synced = JSON.stringify({ 1: { id: '1', name: 'A', quantity: 3 }, 2: { id: '2', name: 'B', quantity: 1 } });
+  for (const broken of ['[{"id":1,', new Error('storage error')]) {
+    const { app } = fixture({ 'inv.items.v1': broken, 'inv.sheetSynced.v1': synced });
+    assert.equal(app.state.items.length, 0);
+    assert.equal(app.pendingSyncCount(), 0);
+  }
+  // 自分で全部消したときは、これまでどおりスプシからも消す
+  const { app } = fixture({ 'inv.items.v1': '[]', 'inv.sheetSynced.v1': synced });
+  assert.equal(app.pendingSyncCount(), 2);
 });

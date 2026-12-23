@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         棚卸し・在庫管理
 // @namespace    https://taka5318.github.io/inventory-scanner/
-// @version      1.3.1
+// @version      1.3.2
 // @description  JANバーコードを連続スキャンして数量を蓄積する棚卸し・在庫管理。商品名/ASINと購入履歴（購入日・金額）はASINスキャナーと同じGAS経由で自動取得し、在庫はスプレッドシートへ自動で蓄積します（GAS URLは各自設定）。
 // @author       Muse
 // @match        https://taka5318.github.io/inventory-scanner/*
@@ -22,11 +22,12 @@
 (function () {
 'use strict';
 
-var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.1';
+var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.2';
 var RAW_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/inventory.user.js';
 var SHEET_GAS_CODE_URL = 'https://github.com/taka5318/mercari-shops-scripts/blob/main/inventory-sheet.gs';
 var KEYS = { items: 'inv.items.v1', cache: 'inv.janCache.v1', gas: 'inv.gasUrl.v1',
   sheetGas: 'inv.sheetGasUrl.v1', sheetLink: 'inv.sheetLink.v1', synced: 'inv.sheetSynced.v1' };
+var SHEET_GAS_VERSION = '1.0.1';   // inventory-sheet.gs の最新版。古いデプロイには貼り替えを案内する
 var MAX_QTY = 999999;
 var MAX_PRICE = 100000000;
 var LIST_PAGE_SIZE = 50;
@@ -83,14 +84,21 @@ function sameLot(a, b) {
     && (a.unitPrice == null ? null : a.unitPrice) === (b.unitPrice == null ? null : b.unitPrice);
 }
 
+// 統合先の空欄の商品名・ASINを埋める。両方そろったら「取得失敗」等の表示を残さない
+function fillProduct(target, source) {
+  if (target.name && target.asin) return;
+  if (!target.name && source.name) target.name = source.name;
+  if (!target.asin && source.asin) target.asin = source.asin;
+  if (target.name && target.asin) { target.lookupStatus = 'ok'; target.candidates = []; }
+}
+
 // 同じロットに加算する。上限を超えるときは元の数量と入力を残す。
 function addToItems(items, entry) {
   for (var i = 0; i < items.length; i++) {
     if (sameLot(items[i], entry)) {
       if (items[i].quantity + entry.quantity > MAX_QTY) return { item: items[i], merged: false, overflow: true };
       items[i].quantity += entry.quantity;
-      if (!items[i].name && entry.name) items[i].name = entry.name;
-      if (!items[i].asin && entry.asin) items[i].asin = entry.asin;
+      fillProduct(items[i], entry);
       items[i].updatedAt = entry.updatedAt;
       return { item: items[i], merged: true };
     }
@@ -108,8 +116,7 @@ function mergeIntoExistingLot(items, item) {
     if (sameLot(other, item)) {
       if (other.quantity + item.quantity > MAX_QTY) continue;
       other.quantity += item.quantity;
-      if (!other.name && item.name) other.name = item.name;
-      if (!other.asin && item.asin) other.asin = item.asin;
+      fillProduct(other, item);
       other.updatedAt = new Date().toISOString();
       items.splice(items.indexOf(item), 1);
       return other;
@@ -211,6 +218,8 @@ function prepareCsvImport(text, defaultDate) {
   if (!hasHeader) columns = [0, 1, 2, 3, 4, 5];
   for (var i = hasHeader ? 1 : 0; i < rows.length; i++) {
     var row = rows[i];
+    // 行を消してExcelで保存すると、カンマだけの行が残ることがある
+    if (row.every(function (v) { return !v.trim(); })) continue;
     var read = function (col) { return (row[columns[col]] || '').trim(); };
     // 書き出し時に数式対策で付けた ' を外す（csvEscape と同じ文字。タブ・改行で始まる名前も戻す）
     var name = read(0).replace(/^'([=+\-@\t\r])/, '$1');
@@ -463,15 +472,21 @@ if (typeof document === 'undefined') return;
 // ---------- 保存 ----------
 
 var loadWarning = '';
+var loadFailed = {};   // 読み込めなかった保存データのキー
 function loadJson(key, fallback, validate) {
   var raw = '';
-  try { raw = GM_getValue(key, ''); } catch (e) { return fallback; }
+  try { raw = GM_getValue(key, ''); } catch (e) {
+    loadFailed[key] = true;
+    loadWarning = '保存データを読み込めませんでした。ページを再読み込みしてください。';
+    return fallback;
+  }
   if (!raw) return fallback;
   try {
     var v = JSON.parse(raw);
     if (validate && !validate(v)) throw new Error('形式が不正');
     return v;
   } catch (e) {
+    loadFailed[key] = true;
     // 壊れたデータを黙って上書きしないよう退避しておく
     try { GM_setValue(key + '.corrupt.' + Date.now(), raw); } catch (e2) {}
     loadWarning = '保存データの一部が壊れていたため、退避して空の状態で起動しました。';
@@ -511,6 +526,12 @@ var state = {
   sheetLink: '',      // スプレッドシート本体のURL（ボタン用）
   synced: loadJson(KEYS.synced, {}, function (v) { return v && typeof v === 'object' && !Array.isArray(v); }),
 };
+// 在庫を読み込めずに空で起動したときは、送信済みの記録も空にする。
+// 残したままだと「全行を削除した」とみなし、スプシの在庫一覧まで消してしまう
+if (loadFailed[KEYS.items]) {
+  state.synced = {};
+  try { GM_setValue(KEYS.synced, '{}'); } catch (e) {}
+}
 try { state.gasUrl = GM_getValue(KEYS.gas, '') || ''; } catch (e) {}
 try { state.sheetGasUrl = GM_getValue(KEYS.sheetGas, '') || ''; } catch (e) {}
 try { state.sheetLink = GM_getValue(KEYS.sheetLink, '') || ''; } catch (e) {}
@@ -995,7 +1016,8 @@ function applyHistoryCandidate(item, cand, auto) {
     : (cand.sellQty > 1 ? '仕入値' + yen(cand.price) + '÷販売入数' + cand.sellQty : '');
   item.autoHistoryEligible = false;
   item.updatedAt = new Date().toISOString();
-  var merged = mergeIntoExistingLot(state.items, item);
+  // 編集中の行は統合しない（編集欄が入力ごと消えるため）。保存・取消のときに統合する
+  var merged = state.editingId === item.id ? null : mergeIntoExistingLot(state.items, item);
   if (auto) saveLookupChanges();
   else { persist(); render(); }
   toast((auto ? '購入履歴から自動反映しました: ' : '購入履歴を反映しました: ')
@@ -1019,7 +1041,7 @@ function revertHistory(item) {
 // 在庫が変わるたび（persist）に少し待ってから、前回送信分との差分だけをGASへPOSTする。
 // 失敗しても差分は消えないので、次の変更・再読み込み・自動再試行で送り直す。
 
-var sync = { timer: null, timerAt: 0, busy: false, failCount: 0, lastAt: null, lastError: '' };
+var sync = { timer: null, timerAt: 0, busy: false, failCount: 0, lastAt: null, lastError: '', gasVersion: '' };
 
 function deviceLabel() {
   var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
@@ -1078,6 +1100,7 @@ function flushSync() {
     batch.deletes.forEach(function (r) { delete state.synced[r.id]; });
     persistSynced();
     if (body.sheetUrl) setSheetLink(body.sheetUrl);
+    sync.gasVersion = body.version || '';
     sync.failCount = 0;
     sync.lastError = '';
     sync.lastAt = new Date();
@@ -1120,6 +1143,7 @@ function saveSheetGas() {
         state.sheetLink = '';
       }
       state.sheetGasUrl = url;
+      sync.gasVersion = body.version || '';
       sync.failCount = 0; sync.lastError = '';
       persistSheet();
       setSheetLink(body.sheetUrl);
@@ -1195,6 +1219,10 @@ function renderSyncStatus() {
       + (sync.timer ? Math.max(1, Math.round((sync.timerAt - Date.now()) / 1000)) + '秒後に' : '') + '自動で再試行します）';
   } else if (pending) text = 'スプシ連携中。未送信 ' + pending + '件（まもなく自動送信）';
   else text = 'スプシ連携中。すべて反映済み' + (sync.lastAt ? '（最終送信 ' + timeStr(sync.lastAt) + '）' : '');
+  if (sync.gasVersion && compareVersion(sync.gasVersion, SHEET_GAS_VERSION) < 0) {
+    text += '　※スプシ側のGASが古い版（v' + sync.gasVersion + '）です。下の inventory-sheet.gs の v' + SHEET_GAS_VERSION
+      + ' に貼り替え、「デプロイを管理 → 編集 → 新バージョン」で更新してください。';
+  }
   els.sheetStatus.textContent = text;
   els.sheetStatus.className = 'hint' + (sync.lastError ? ' sync-error' : '');
 }
@@ -1735,7 +1763,9 @@ function itemRow(it) {
 
   var actions = h('td', {},
     h('button', { class: 'sub small', text: '編集', onclick: function () {
-      state.editingId = it.id; state.editDraft = null; renderList();
+      cancelEdit();
+      if (!findItem(it.id)) return;   // 編集していた行に統合された
+      state.editingId = it.id; renderList();
     } }),
     ' ',
     h('button', { class: 'danger small', text: '削除', onclick: function () {
@@ -1778,6 +1808,15 @@ function adjust(it, delta) {
   it.quantity = nextQty;
   it.updatedAt = new Date().toISOString();
   persist(); render(); els.scanJan.focus();
+}
+
+// 編集をやめる。編集中に履歴が反映されて同じロットになっていた行は、ここで統合する
+function cancelEdit() {
+  var edited = state.editingId == null ? null : findItem(state.editingId);
+  state.editingId = null;
+  state.editDraft = null;
+  if (edited && mergeIntoExistingLot(state.items, edited)) persist();
+  renderList();
 }
 
 function editRow(it) {
@@ -1900,7 +1939,7 @@ function editRow(it) {
       } }),
       ' ',
       h('button', { class: 'sub small', text: '取消', onclick: function () {
-        state.editingId = null; state.editDraft = null; renderList(); els.scanJan.focus();
+        cancelEdit(); els.scanJan.focus();
       } })));
 }
 
@@ -1962,11 +2001,16 @@ function addScan() {
     els.scanJan.select();
     return;
   }
+  // 追加できないときは全選択し、次のスキャンが後ろにつながらないようにする
   var p = scanParams();
-  if (!p) return;
+  if (!p) { els.scanJan.select(); return; }
   var entry = newEntry({ jan: jan }, p);
   var result = addToItems(state.items, entry);
-  if (result.overflow) { toast('このロットの数量が上限 ' + MAX_QTY + ' 個を超えるため追加できません。'); return; }
+  if (result.overflow) {
+    toast('このロットの数量が上限 ' + MAX_QTY + ' 個を超えるため追加できません。');
+    els.scanJan.select();
+    return;
+  }
   els.scanJan.value = '';
   els.scanQty.value = '1';   // 大量数量のまま次の商品をスキャンする事故防止
   els.lastScan.textContent = '直前のスキャン　' + (result.item.name ? result.item.name + ' / ' : '') + jan

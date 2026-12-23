@@ -483,6 +483,50 @@ const scenarios = [
       ];
     },
   },
+  {
+    name: '編集中に履歴が自動反映され同じロットになっても、編集欄と入力が消えない',
+    hash: 'historyDelay=400&seed=' + encodeURIComponent(JSON.stringify([
+      { id: 1, jan: JAN_A, name: 'テスト商品', asin: 'B0HARNESS1', purchaseDate: '2026-11-01', unitPrice: 500, quantity: 2,
+        lookupStatus: 'ok', historyStatus: 'ok', historyKey: JAN_A + '|B0HARNESS1|テスト商品', candidates: [], historyCandidates: [] },
+    ])),
+    run: async (w, H) => {
+      H.scan(JAN_A);
+      await wait(150);
+      rowButton(w, '編集', 0).click();
+      setField(w, editField(w, 'name'), '入力中の名前');
+      await waitFor(() => H.items().some((it) => it.historyApplied), 3000);
+      await wait(100);
+      const name = editField(w, 'name');
+      const kept = !!name && name.value === '入力中の名前';
+      const cancel = rowButton(w, '取消', 0);
+      if (cancel) cancel.click();
+      await wait(50);
+      const items = H.items();
+      return [
+        ['入力中の内容が残る', kept, name ? name.value : '編集欄が消えた'],
+        ['取消すると同じロットに合算される', items.length === 1 && items[0].quantity === 3,
+          J(items.map((it) => [it.purchaseDate, it.unitPrice, it.quantity]))],
+      ];
+    },
+  },
+  {
+    name: '数量の上限で追加できないとき、次のスキャンが後ろにつながらない',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      const qty = w.document.querySelectorAll('input[type=number]')[0];
+      qty.value = '999999';
+      H.scan(JAN_A);
+      await wait(50);
+      H.scan(JAN_A);
+      await wait(50);
+      const el = w.document.getElementById('scan-jan');
+      return [
+        ['警告を表示', toastText(w).includes('上限'), toastText(w)],
+        ['全選択して次のスキャンで置き換わる', el.value === JAN_A && el.selectionStart === 0 && el.selectionEnd === JAN_A.length,
+          J([el.value, el.selectionStart, el.selectionEnd])],
+      ];
+    },
+  },
 ];
 
 (async () => {
