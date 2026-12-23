@@ -1,5 +1,5 @@
 /**
- * 棚卸し・在庫管理（inventory.user.js）のスプシ連携用 GAS  v1.0.0
+ * 棚卸し・在庫管理（inventory.user.js）のスプシ連携用 GAS  v1.0.1
  *
  * 在庫管理アプリからの変更（追加・数量変更・編集・削除）を受け取り、
  *   「在庫一覧」シート … アプリの在庫と同じ内容（IDで照合して更新）
@@ -21,7 +21,7 @@
  * スプレッドシートを自動で作ります。
  */
 
-var INV_GAS_VERSION = '1.0.0';
+var INV_GAS_VERSION = '1.0.1';
 var STOCK_SHEET = '在庫一覧';
 var LOG_SHEET = '更新履歴';
 
@@ -138,10 +138,16 @@ function applySync_(ss, body, now) {
     var values = stockRow_(u, id, nowStr, device, tz);
     var prevQty = toNum_(u.prevQuantity);
     var qty = toNum_(u.quantity) || 0;
-    if (rowOf[id] != null) {
+    var current = rowOf[id] == null ? null : data[rowOf[id]];
+    if (current) {
+      // 送り直し（応答を受け取る前にタブを閉じた・全件を送り直す等）でも増減を二重に
+      // 記録しないよう、スプシの今の数量と比べる。内容が同じなら履歴には書かない
+      prevQty = toNum_(current[6]) || 0;
+      var same = sameStock_(current, values, tz);
       data[rowOf[id]] = values;
       changed = true;
       updated++;
+      if (same) return;
     } else if (addedIds[id] != null) {
       appendRows[addedIds[id]] = values;
     } else {
@@ -171,7 +177,8 @@ function applySync_(ss, body, now) {
   deletes.forEach(function (d) {
     var id = cleanId_(d && d.id);
     if (!id) return;
-    if (rowOf[id] != null && addedIds[id] == null) delRows.push(rowOf[id] + 2);
+    if (rowOf[id] == null) return;   // 送り直しで既に消えている行は、履歴にも二重に書かない
+    delRows.push(rowOf[id] + 2);
     var qty = toNum_(d.quantity) || 0;
     logRows.push(logRow_(nowStr, '削除', d, id, -qty, device));
     deleted++;
@@ -192,6 +199,16 @@ function applySync_(ss, body, now) {
 
   return { added: added, updated: updated, deleted: deleted,
     total: Math.max(0, stock.getLastRow() - 1), logged: logRows.length };
+}
+
+// 商品名〜数量・金額メモが同じか（合計・日時・端末は比べない）。
+// シートから読んだ値は、購入日が Date、先頭の ' が外れた文字列になっている
+function sameStock_(a, b, tz) {
+  var text = function (v) {
+    return v instanceof Date ? Utilities.formatDate(v, tz, 'yyyy-MM-dd')
+      : String(v == null ? '' : v).replace(/^'/, '');
+  };
+  return [1, 2, 3, 4, 5, 6, 8].every(function (c) { return text(a[c]) === text(b[c]); });
 }
 
 function stockRow_(u, id, nowStr, device, tz) {
