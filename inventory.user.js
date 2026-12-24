@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         棚卸し・在庫管理
 // @namespace    https://taka5318.github.io/inventory-scanner/
-// @version      1.3.2
+// @version      1.3.3
 // @description  JANバーコードを連続スキャンして数量を蓄積する棚卸し・在庫管理。商品名/ASINと購入履歴（購入日・金額）はASINスキャナーと同じGAS経由で自動取得し、在庫はスプレッドシートへ自動で蓄積します（GAS URLは各自設定）。
 // @author       Muse
 // @match        https://taka5318.github.io/inventory-scanner/*
@@ -22,7 +22,7 @@
 (function () {
 'use strict';
 
-var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.2';
+var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.3';
 var RAW_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/inventory.user.js';
 var SHEET_GAS_CODE_URL = 'https://github.com/taka5318/mercari-shops-scripts/blob/main/inventory-sheet.gs';
 var KEYS = { items: 'inv.items.v1', cache: 'inv.janCache.v1', gas: 'inv.gasUrl.v1',
@@ -1365,7 +1365,7 @@ function buildUi() {
       h('label', {}, '購入日', els.scanDate),
       h('button', { text: '追加', onclick: addScan })),
     els.lastScan,
-    h('div', { class: 'hint', text: 'バーコードスキャナーで連続スキャンすると数量が蓄積されます。ものが多いときは数量を手打ちして1回スキャンしてください（数量は追加後に1に戻ります）。同じJAN・購入日・金額は合算、違うロットは別行になります。購入日・金額を未指定でスキャンすると、購入履歴（仕入れシート／Gmail領収書）を自動で調べ、JANかASINが一致する仕入れシートの記録があれば購入日・金額を自動で反映します（複数あればスキャン日以前で最新のもの。他の候補にはクリックで差し替え可。金額は仕入値÷販売入数の1個あたり）。領収書は注文合計のため、クリックした場合のみ反映します。' }));
+    h('div', { class: 'hint', text: 'バーコードスキャナーで連続スキャンすると数量が蓄積されます。ものが多いときは数量を手打ちして1回スキャンしてください（追加後、数量は1に、金額は空に戻ります。購入日は残ります）。同じJAN・購入日・金額は合算、違うロットは別行になります。購入日・金額を未指定でスキャンすると、購入履歴（仕入れシート／Gmail領収書）を自動で調べ、JANかASINが一致する仕入れシートの記録があれば購入日・金額を自動で反映します（複数あればスキャン日以前で最新のもの。他の候補にはクリックで差し替え可。金額は仕入値÷販売入数の1個あたり）。領収書は注文合計のため、クリックした場合のみ反映します。' }));
 
   // 手入力
   els.mName = h('input', { type: 'text', placeholder: '商品名', style: 'flex:1;min-width:200px' });
@@ -1992,6 +1992,12 @@ function newEntry(fields, p) {
   }, fields);
 }
 
+// 前の商品の数量・金額のまま次の商品を追加する事故防止。購入日は続けて使うので残す
+function resetScanAmounts() {
+  els.scanQty.value = '1';
+  els.scanPrice.value = '';
+}
+
 function addScan() {
   var raw = els.scanJan.value.trim();
   if (!raw) return;
@@ -2012,7 +2018,7 @@ function addScan() {
     return;
   }
   els.scanJan.value = '';
-  els.scanQty.value = '1';   // 大量数量のまま次の商品をスキャンする事故防止
+  resetScanAmounts();
   els.lastScan.textContent = '直前のスキャン　' + (result.item.name ? result.item.name + ' / ' : '') + jan
     + '　今回 +' + p.quantity + '個（読み取り時のロット計 ' + result.item.quantity + '個）';
   els.lastScan.hidden = false;
@@ -2038,7 +2044,7 @@ function addManual() {
   if (!jan) state.items.unshift(entry);
   if (name && asin) cacheProduct(entry);
   els.mName.value = ''; els.mAsin.value = ''; els.mJan.value = '';
-  els.scanQty.value = '1';
+  resetScanAmounts();
   persist(); render(); els.scanJan.focus();
   if (result.item.jan && result.item.lookupStatus === 'none') queueLookup(result.item, {});
   queueHistory(result.item, false);

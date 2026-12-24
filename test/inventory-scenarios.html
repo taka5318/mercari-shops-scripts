@@ -527,6 +527,35 @@ const scenarios = [
       ];
     },
   },
+  {
+    name: '追加すると金額と数量は元に戻り、次の商品に前の金額が入らない',
+    hash: 'gas=0',
+    run: async (w, H) => {
+      const [qty, price] = w.document.querySelectorAll('input[type=number]');
+      const date = w.document.querySelector('input[type=date]');
+      qty.value = '3'; price.value = '1200'; date.value = '2026-11-05';
+      H.scan(JAN_A);
+      await wait(50);
+      const afterScan = [qty.value, price.value, date.value];
+      H.scan(JAN_B);
+      await wait(50);
+      price.value = '800';
+      w.document.querySelector('input[placeholder="商品名"]').value = '手入力の商品';
+      Array.from(w.document.querySelectorAll('button')).find((b) => b.textContent === '手入力で追加').click();
+      await wait(50);
+      const afterManual = price.value;
+      qty.value = '0'; price.value = '500';
+      H.scan(JAN_A);
+      await wait(50);
+      const prices = H.items().map((it) => it.unitPrice);
+      return [
+        ['スキャン後: 数量1・金額は空・購入日は残る', J(afterScan) === J(['1', '', '2026-11-05']), J(afterScan)],
+        ['金額は入力した商品だけに入る', J(prices) === J([800, null, 1200]), J(prices)],
+        ['手入力で追加した後も金額は空', afterManual === '', afterManual],
+        ['追加できなかったときは金額を残す', price.value === '500', price.value],
+      ];
+    },
+  },
 ];
 
 (async () => {
