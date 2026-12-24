@@ -61,10 +61,11 @@ function book() {
     assert.equal(res.ok, true, res.error);
     return res;
   };
+  const list = () => JSON.parse(context.module.exports.doGet({ parameter: { action: 'list' } }).text);
   // 更新履歴の [操作, 数量, 増減]
   const log = () => sheets['更新履歴'].rows.slice(1).map(r => [r[1], r[8], r[9]]);
   const stock = () => sheets['在庫一覧'].rows.slice(1);
-  return { send, log, stock };
+  return { send, log, stock, list };
 }
 
 const row = extra => ({ id: '1', name: '=商品', asin: 'B000000001', jan: '4901234567894',
@@ -107,4 +108,16 @@ test('a row deleted by hand in the sheet comes back when the app sends it', () =
   send({ deletes: [row()] });
   send({ upserts: [row({ quantity: 2, prevQuantity: 3 })] });
   assert.deepEqual(stock().map(r => [r[0], r[6]]), [['2', 3], ['1', 2]]);
+});
+
+test('the phone stocktake gets products and quantities, but no price or purchase date', () => {
+  const { send, list } = book();
+  assert.deepEqual(list().items, []);
+  send({ upserts: [row(), row({ id: '2', name: '手入力', jan: '', asin: '', quantity: 0 })] });
+  const res = list();
+  assert.equal(res.inventorySheet, true);
+  assert.deepEqual(res.items, [{ name: '=商品', asin: 'B000000001', jan: '4901234567894', quantity: 3 },
+    { name: '手入力', asin: '', jan: '', quantity: 0 }]);
+  assert.match(res.updatedAt, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.doesNotMatch(JSON.stringify(res), /500|2026-11-01/);
 });
