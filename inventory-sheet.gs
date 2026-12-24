@@ -1,10 +1,10 @@
 /**
- * 棚卸し・在庫管理（inventory.user.js）のスプシ連携用 GAS  v1.0.1
+ * 棚卸し・在庫管理（inventory.user.js）のスプシ連携用 GAS  v1.1.0
  *
  * 在庫管理アプリからの変更（追加・数量変更・編集・削除）を受け取り、
  *   「在庫一覧」シート … アプリの在庫と同じ内容（IDで照合して更新）
  *   「更新履歴」シート … 変更を1行ずつ追記して蓄積
- * に書き込みます。
+ * に書き込みます。ASINスキャナの「棚卸し」（スマホ）には、在庫一覧の商品と数量だけを返します。
  *
  * ■ 設定手順
  * 1. 新しいGoogleスプレッドシートを作る
@@ -21,7 +21,7 @@
  * スプレッドシートを自動で作ります。
  */
 
-var INV_GAS_VERSION = '1.0.1';
+var INV_GAS_VERSION = '1.1.0';
 var STOCK_SHEET = '在庫一覧';
 var LOG_SHEET = '更新履歴';
 
@@ -48,10 +48,29 @@ function doGet(e) {
       return json_({ ok: true, inventorySheet: true, version: INV_GAS_VERSION,
         sheetUrl: ss.getUrl(), rows: Math.max(0, stock.getLastRow() - 1) });
     }
+    if (action === 'list') return json_(listStock_(getBook_()));
     return json_({ ok: false, error: '不明なaction: ' + action });
   } catch (err) {
     return json_({ ok: false, error: errText_(err) });
   }
+}
+
+// スマホの棚卸しで数と突き合わせるための一覧。購入日・金額・メモは返さない
+function listStock_(ss) {
+  var sh = ss.getSheetByName(STOCK_SHEET);
+  var last = sh ? sh.getLastRow() : 0;
+  var tz = ss.getSpreadsheetTimeZone() || Session.getScriptTimeZone();
+  var latest = '';
+  var items = [];
+  if (last > 1) {
+    sh.getRange(2, 1, last - 1, STOCK_HEADER.length).getValues().forEach(function (r) {
+      if (r[1] === '' && r[2] === '' && r[3] === '') return;
+      items.push({ name: String(r[1]), asin: String(r[2]), jan: String(r[3]), quantity: toNum_(r[6]) || 0 });
+      var at = r[10] instanceof Date ? Utilities.formatDate(r[10], tz, 'yyyy-MM-dd HH:mm:ss') : String(r[10] || '');
+      if (at > latest) latest = at;
+    });
+  }
+  return { ok: true, inventorySheet: true, version: INV_GAS_VERSION, items: items, updatedAt: latest };
 }
 
 function doPost(e) {

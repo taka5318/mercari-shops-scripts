@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         棚卸し・在庫管理
 // @namespace    https://taka5318.github.io/inventory-scanner/
-// @version      1.3.3
+// @version      1.3.4
 // @description  JANバーコードを連続スキャンして数量を蓄積する棚卸し・在庫管理。商品名/ASINと購入履歴（購入日・金額）はASINスキャナーと同じGAS経由で自動取得し、在庫はスプレッドシートへ自動で蓄積します（GAS URLは各自設定）。
 // @author       Muse
 // @match        https://taka5318.github.io/inventory-scanner/*
@@ -22,12 +22,12 @@
 (function () {
 'use strict';
 
-var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.3';
+var VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.4';
 var RAW_URL = 'https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/inventory.user.js';
 var SHEET_GAS_CODE_URL = 'https://github.com/taka5318/mercari-shops-scripts/blob/main/inventory-sheet.gs';
 var KEYS = { items: 'inv.items.v1', cache: 'inv.janCache.v1', gas: 'inv.gasUrl.v1',
   sheetGas: 'inv.sheetGasUrl.v1', sheetLink: 'inv.sheetLink.v1', synced: 'inv.sheetSynced.v1' };
-var SHEET_GAS_VERSION = '1.0.1';   // inventory-sheet.gs の最新版。古いデプロイには貼り替えを案内する
+var SHEET_GAS_VERSION = '1.1.0';   // inventory-sheet.gs の最新版。古いデプロイには貼り替えを案内する
 var MAX_QTY = 999999;
 var MAX_PRICE = 100000000;
 var LIST_PAGE_SIZE = 50;
