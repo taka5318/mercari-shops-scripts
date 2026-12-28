@@ -1,10 +1,10 @@
 // ==UserScript==
-// @name         メルカリShops｜クリックポストまとめ申込CSV作成 v1.0.1
+// @name         メルカリShops｜クリックポストまとめ申込CSV作成 v1.1.0
 // @namespace    fc-buppan/clickpost-csv
-// @version      1.0.1
+// @version      1.1.0
 // @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @downloadURL  https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
-// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）をダウンロードします。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
+// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）をダウンロードします。お試しで右端（9・10列目）に商品名・数量を足せます。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
 // @author       Muse
 // @match        https://mercari-shops.com/seller/shops/*/orders*
 // @grant        none
@@ -14,10 +14,12 @@
 (function () {
 'use strict';
 
-var VERSION = '1.0.1';
+var VERSION = '1.1.0';
 var PANEL_ID = 'fc-clickpost-csv-panel';
 var MAX_PER_FILE = 40;
 var CSV_HEADER = ['お届け先郵便番号', 'お届け先氏名', 'お届け先敬称', 'お届け先住所1行目', 'お届け先住所2行目', 'お届け先住所3行目', 'お届け先住所4行目', '内容品'];
+// お試し: 印刷したラベルとの照合用に右端へ足す列。クリックポストが受け付けるかは未確認なので初期値はオフ。
+var EXTRA_HEADER = ['商品名', '数量'];
 
 /* ================= 純粋ロジック（単体テスト対象） ================= */
 
@@ -106,22 +108,58 @@ function csvEscape(v) {
 }
 
 // orders（検証済み行の配列）から CSV テキスト（ヘッダー付き・CRLF）を作る
-function buildCsvText(rows) {
+function buildCsvText(rows, withExtra) {
   if (!rows.length) throw new Error('対象が0件です。');
   if (rows.length > MAX_PER_FILE) throw new Error('1ファイル上限は40件です（' + rows.length + '件）。分割してください。');
-  var lines = [CSV_HEADER.join(',')];
+  var lines = [(withExtra ? CSV_HEADER.concat(EXTRA_HEADER) : CSV_HEADER).join(',')];
   rows.forEach(function (r) { lines.push(r.map(csvEscape).join(',')); });
   return lines.join('\r\n') + '\r\n';
 }
 
-// 40件ごとに分割して [{text, count}] を返す
-function buildCsvFiles(orders) {
+// 40件ごとに分割して [{text, count}] を返す。withExtra なら右端に商品名・数量を足す
+function buildCsvFiles(orders, withExtra) {
   var files = [];
   for (var i = 0; i < orders.length; i += MAX_PER_FILE) {
     var chunk = orders.slice(i, i + MAX_PER_FILE);
-    files.push({ text: buildCsvText(chunk.map(toCsvRow)), count: chunk.length });
+    files.push({ text: buildCsvText(chunk.map(function (o) { return withExtra ? toCsvRow(o).concat(extraCells(o)) : toCsvRow(o); }), withExtra), count: chunk.length });
   }
   return files;
+}
+
+// 注文データから商品ごとの {label, quantity} を取り出す。個数が分からなければ quantity は 0。
+// 個数は orderProducts に無く shippingSegments 側だけにあることがある（発送待ちまとめと同じ読み方）。
+function lineItemsFromNode(node) {
+  function collect(list) {
+    var map = new Map();
+    (list || []).forEach(function (p) {
+      if (!p || !p.name) return;
+      var label = p.name + (p.variant && p.variant.name ? '（' + p.variant.name + '）' : '');
+      map.set(label, (map.get(label) || 0) + (Number(p.quantity) || 0));
+    });
+    return map;
+  }
+  var segmentProducts = [];
+  ((node && node.shippingSegments) || []).forEach(function (seg) {
+    segmentProducts = segmentProducts.concat((seg && seg.orderProducts) || []);
+  });
+  var main = collect(node && node.orderProducts);
+  var seg = collect(segmentProducts);
+  if (!main.size) main = seg;
+  return Array.from(main, function (e) { return { label: e[0], quantity: e[1] || seg.get(e[0]) || 0 }; });
+}
+// 合計個数。1つでも個数不明の商品があれば 0（少ない個数を正しい数として見せない）
+function totalQuantity(items) {
+  if (!items.length || items.some(function (it) { return !it.quantity; })) return 0;
+  return items.reduce(function (sum, it) { return sum + it.quantity; }, 0);
+}
+
+// 右端に足す2列。照合用なので、Shift-JISに無い文字は「〓」、区切りと紛れる , と " は全角にして申込を止めない。
+function extraCells(order) {
+  var map = buildSjisMap();
+  var name = Array.from((order.products || []).join(' / ').replace(/\s+/g, ' ').trim(), function (ch) {
+    return ch === ',' ? '，' : ch === '"' ? '”' : map.has(ch) ? ch : '〓';
+  }).join('');
+  return [name || '(商品名未取得)', order.quantity ? String(order.quantity) : '不明'];
 }
 
 var PREF_RE = /^(北海道|東京都|京都府|大阪府|(?:青森|岩手|宮城|秋田|山形|福島|茨城|栃木|群馬|埼玉|千葉|神奈川|新潟|富山|石川|福井|山梨|長野|岐阜|静岡|愛知|三重|滋賀|兵庫|奈良|和歌山|鳥取|島根|岡山|広島|山口|徳島|香川|愛媛|高知|福岡|佐賀|長崎|熊本|大分|宮崎|鹿児島|沖縄)県)/;
@@ -136,7 +174,7 @@ function prefCity(address) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, prefCity };
+  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, EXTRA_HEADER, extraCells, lineItemsFromNode, totalQuantity, prefCity };
   return;
 }
 
@@ -199,16 +237,6 @@ function recipientFromNode(node) {
   var body = ((ad.state && ad.state.name) || '') + (ad.city || '') + (ad.address1 || '') + (ad.address2 ? '\n' + ad.address2 : '');
   return { name: name.trim(), postal: String(ad.zipCode || ''), address: body };
 }
-function productsFromNode(node) {
-  var items = [];
-  (node.orderProducts || []).forEach(function (p) {
-    if (!p || !p.name) return;
-    var v = p.variant && p.variant.name ? '（' + p.variant.name + '）' : '';
-    items.push(p.name + v + (p.quantity ? ' ×' + p.quantity : ''));
-  });
-  return items;
-}
-
 // 現在ページの表＋Reactデータから注文を集める（既存 parseTable の列判定を流用）
 function parseCurrentPage(into) {
   var table = ordersTable();
@@ -220,6 +248,7 @@ function parseCurrentPage(into) {
     var t = txt(th);
     if (t.indexOf('注文番号') >= 0) col.order = i;
     else if (t.indexOf('購入者') >= 0) col.buyer = i;
+    else if (t.indexOf('注文商品') >= 0) col.items = i;
     else if (t.indexOf('購入金額') >= 0) col.amount = i;
     else if (t.indexOf('発送状況') >= 0) col.shipping = i;
     else if (t.indexOf('配送方法') >= 0) col.method = i;
@@ -245,6 +274,8 @@ function parseCurrentPage(into) {
     if (!id) return;
     var node = reactByKey[id];
     var rec = node ? recipientFromNode(node) : { name: '', postal: '', address: '' };
+    var items = lineItemsFromNode(node);
+    var qm = col.items !== undefined ? txt(tds[col.items]).match(/合計数量[：:]\s*(\d+)/) : null;
     into.set(id, {
       id: id,
       buyer: col.buyer !== undefined ? txt(tds[col.buyer]) : (node && node.customerInfo && node.customerInfo.nickname) || '',
@@ -252,7 +283,8 @@ function parseCurrentPage(into) {
       status: col.status !== undefined ? txt(tds[col.status]) : String((node && node.status) || ''),
       shipping: col.shipping !== undefined ? txt(tds[col.shipping]) : '',
       method: col.method !== undefined ? txt(tds[col.method]) : '',
-      products: node ? productsFromNode(node) : [],
+      products: items.map(function (it) { return it.label + (it.quantity ? ' ×' + it.quantity : ''); }),
+      quantity: totalQuantity(items) || (qm ? Number(qm[1]) : 0),
       name: rec.name, postal: rec.postal, address: rec.address,
     });
     n++;
@@ -402,7 +434,7 @@ function onCreateCsv() {
     if (!o.address || !o.name || !o.postal) { errors.push(o.buyer + '（' + o.id + '）: 宛先が取得できていません（匿名配送の可能性）'); return; }
     try {
       toCsvRow({ postal: o.postal, name: o.name, address: o.address, item: item });
-      ok.push({ postal: o.postal, name: o.name, address: o.address, item: item, buyer: o.buyer, id: o.id });
+      ok.push({ postal: o.postal, name: o.name, address: o.address, item: item, buyer: o.buyer, id: o.id, products: o.products, quantity: o.quantity });
     } catch (e) {
       errors.push(o.buyer + '（' + o.id + '）: ' + e.message);
     }
@@ -427,19 +459,23 @@ function onCreateCsv() {
     return;
   }
   try {
-    var files = buildCsvFiles(ok);
+    var withExtra = panel.querySelector('[data-fc="extra"]').checked;
+    var files = buildCsvFiles(ok, withExtra);
     var now = new Date();
     var stamp = now.getFullYear() + ('0' + (now.getMonth() + 1)).slice(-2) + ('0' + now.getDate()).slice(-2)
       + '-' + ('0' + now.getHours()).slice(-2) + ('0' + now.getMinutes()).slice(-2);
     files.forEach(function (f, i) {
-      var name = 'clickpost-matome-' + stamp + (files.length > 1 ? '-' + (i + 1) + 'of' + files.length : '') + '.csv';
+      var name = 'clickpost-matome-' + (withExtra ? 'test10col-' : '') + stamp + (files.length > 1 ? '-' + (i + 1) + 'of' + files.length : '') + '.csv';
       downloadBytes(encodeShiftJis(f.text), name);
     });
+    var unknown = ok.filter(function (o) { return !o.products.length || !o.quantity; });
     // 確認用リスト（ニックネーム・都道府県+市区町村のみ。宛先全文は入れない）
     var confirm = ok.map(function (o, i) {
       return (i + 1) + '. ' + o.buyer + ' → ' + o.name + ' ／ ' + prefCity(o.address) + ' ／ ' + o.id;
     }).join('\n');
     setStatus('CSVを作成しました: ' + ok.length + '件（' + files.length + 'ファイル、Shift-JIS）。'
+      + (withExtra ? '\n【お試し】右端に商品名・数量を足しました。まず1件だけアップロードし、支払い前の確認画面で宛先と内容品を確かめてください。エラーになったらチェックを外して作り直してください。' : '')
+      + (withExtra && unknown.length ? '\n⚠ 商品名か数量を読み取れなかった注文が ' + unknown.length + '件あります。注文画面で確認してください。' : '')
       + '\nクリックポスト「まとめ申込」でアップロードしてください: https://clickpost.jp/labels/multiple_upload'
       + (errors.length ? '\n除外 ' + errors.length + '件:\n' + errors.join('\n') : '')
       + '\n--- 確認用（CSVの並び順） ---\n' + confirm);
@@ -466,6 +502,7 @@ function mount() {
     + '<button type="button" data-fc="sel-none" style="padding:6px 10px;cursor:pointer">選択解除</button>'
     + '</div>'
     + '<label style="display:block;margin:6px 0">内容品 <input type="text" data-fc="item" value="玩具" maxlength="15" style="width:120px;padding:4px"></label>'
+    + '<label style="display:block;margin:6px 0;cursor:pointer"><input type="checkbox" data-fc="extra"> 【お試し】CSVの右端に商品名・数量を足す（照合用）</label>'
     + '<div data-fc="list" style="max-height:38vh;overflow:auto;border:1px solid #ddd;border-radius:6px;padding:6px"></div>'
     + '<button type="button" data-fc="create" style="margin-top:8px;padding:8px 14px;cursor:pointer;font-weight:700">CSVを作成してダウンロード</button>'
     + '<div data-fc="status" style="margin-top:8px;white-space:pre-wrap"></div>';

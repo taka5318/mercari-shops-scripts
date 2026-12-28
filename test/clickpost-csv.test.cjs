@@ -1,0 +1,43 @@
+// クリックポストまとめ申込CSVの単体テスト（架空データ）。
+//   node --test test/clickpost-csv.test.cjs
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const core = require('../mercari-clickpost-csv.user.js');
+
+const order = (n, extra = {}) => ({ postal: '100-0001', name: '試験 太郎' + n, address: '東京都千代田区千代田1-1', item: '玩具',
+  buyer: '購入者' + n, id: 'order_T' + n, products: ['試験商品 ×2'], quantity: 2, ...extra });
+
+test('申込用CSVは公式の8列のまま（商品名・数量を混ぜない）', () => {
+  const lines = core.buildCsvFiles([order(1)])[0].text.trimEnd().split('\r\n');
+  assert.equal(lines[0], 'お届け先郵便番号,お届け先氏名,お届け先敬称,お届け先住所1行目,お届け先住所2行目,お届け先住所3行目,お届け先住所4行目,内容品');
+  assert.equal(lines[1], '1000001,試験 太郎1,様,東京都千代田区千代田1-1,,,,玩具');
+});
+
+test('お試し: 右端に2列足しても元の8列は変わらない', () => {
+  const orders = Array.from({ length: 41 }, (_, i) => order(i + 1));
+  const plain = core.buildCsvFiles(orders), extra = core.buildCsvFiles(orders, true);
+  assert.deepEqual(extra.map(f => f.count), [40, 1]);
+  extra.forEach((f, i) => {
+    const base = plain[i].text.trimEnd().split('\r\n');
+    assert.deepEqual(f.text.trimEnd().split('\r\n'), base.map((l, n) => l + (n ? ',試験商品 ×2,2' : ',商品名,数量')));
+  });
+});
+
+test('お試し: 絵文字や , " があっても列がずれず Shift-JIS にできる', () => {
+  const o = order(1, { products: ['A,"B"\n🧸 ×1', 'C ×1'] });
+  assert.deepEqual(core.extraCells(o), ['A，”B” 〓 ×1 / C ×1', '2']);
+  const text = core.buildCsvFiles([o], true)[0].text;
+  assert.equal(new TextDecoder('shift_jis').decode(core.encodeShiftJis(text)), text);
+  assert.deepEqual(core.extraCells(order(1, { products: [], quantity: 0 })), ['(商品名未取得)', '不明']);
+});
+
+test('個数は orderProducts、無ければ shippingSegments から読む', () => {
+  const A = { name: 'A', variant: { name: '赤' } }, B = { name: 'B' };
+  const items = node => core.lineItemsFromNode(node);
+  assert.deepEqual(items({ orderProducts: [{ ...A, quantity: 2 }, { ...B, quantity: 1 }] }), [{ label: 'A（赤）', quantity: 2 }, { label: 'B', quantity: 1 }]);
+  const seg = items({ orderProducts: [A], shippingSegments: [{ orderProducts: [{ ...A, quantity: 3 }] }] });
+  assert.deepEqual(seg, [{ label: 'A（赤）', quantity: 3 }]);
+  assert.equal(core.totalQuantity(seg), 3);
+  assert.equal(core.totalQuantity(items({ orderProducts: [{ ...A, quantity: 2 }, B] })), 0, '一部不明なら合計を出さない');
+  assert.deepEqual(items(undefined), []);
+});
