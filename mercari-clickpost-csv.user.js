@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         メルカリShops｜クリックポストまとめ申込CSV作成
 // @namespace    fc-buppan/clickpost-csv
-// @version      1.2.0
+// @version      1.3.0
 // @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @downloadURL  https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
-// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）と、同じ並び順の確認用CSV（商品名・数量つき）をダウンロードします。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
+// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）と、同じ並び順の確認用Excel（商品名・数量つき）をダウンロードします。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
 // @author       Muse
 // @match        https://mercari-shops.com/seller/shops/*/orders*
 // @grant        none
@@ -14,7 +14,7 @@
 (function () {
 'use strict';
 
-var VERSION = '1.2.0';
+var VERSION = '1.3.0';
 var PANEL_ID = 'fc-clickpost-csv-panel';
 var MAX_PER_FILE = 40;
 var CSV_HEADER = ['お届け先郵便番号', 'お届け先氏名', 'お届け先敬称', 'お届け先住所1行目', 'お届け先住所2行目', 'お届け先住所3行目', 'お届け先住所4行目', '内容品'];
@@ -154,24 +154,93 @@ function totalQuantity(items) {
   return items.reduce(function (sum, it) { return sum + it.quantity; }, 0);
 }
 
-// 購入者が決めた文字列を Excel が数式として実行しないよう、先頭に ' を付ける
-function plainCell(v) {
-  var s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
-  return /^[=+\-@]/.test(s) ? "'" + s : s;
-}
-// 確認用CSV。並び順と40件ごとの区切りは buildCsvFiles と同じ。
-// 絵文字入りのニックネームや商品名も残せるよう、BOM付きUTF-8（Excelで開ける）にする。
-function buildCheckFiles(orders) {
+// 確認用の表。並び順と40件ごとの区切りは buildCsvFiles と同じ。[{rows, count}] を返す
+function buildCheckTables(orders) {
   var files = [];
   for (var i = 0; i < orders.length; i += MAX_PER_FILE) {
-    var lines = [CHECK_HEADER.join(',')];
-    orders.slice(i, i + MAX_PER_FILE).forEach(function (o, n) {
-      lines.push([n + 1, o.name, o.buyer, (o.products || []).join(' / ') || '(商品名未取得)', o.quantity || '不明', o.id]
-        .map(plainCell).map(csvEscape).join(','));
+    var rows = orders.slice(i, i + MAX_PER_FILE).map(function (o, n) {
+      return [n + 1, o.name, o.buyer, (o.products || []).join(' / ') || '(商品名未取得)', o.quantity || '不明', o.id]
+        .map(function (v) { return typeof v === 'number' ? v : String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); });
     });
-    files.push({ text: '\uFEFF' + lines.join('\r\n') + '\r\n', count: lines.length - 1 });
+    files.push({ rows: [CHECK_HEADER].concat(rows), count: rows.length });
   }
   return files;
+}
+
+function xmlText(s) {
+  return String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+// 列幅の目安（半角=1、全角・絵文字=2）。長すぎる列は60で止め、セル内で折り返す
+function columnWidth(rows, c) {
+  var max = 0;
+  rows.forEach(function (row) {
+    var w = 0;
+    for (var ch of String(row[c])) w += /[\u0020-\u007e\uff61-\uff9f]/.test(ch) ? 1 : 2;
+    if (w > max) max = w;
+  });
+  return Math.min(60, Math.ceil(max * 1.1) + 2);
+}
+var crcTable = null;
+function crc32(bytes) {
+  if (!crcTable) {
+    crcTable = [];
+    for (var n = 0; n < 256; n++) {
+      var c = n;
+      for (var k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+  }
+  var crc = 0xffffffff;
+  for (var i = 0; i < bytes.length; i++) crc = crcTable[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+// 無圧縮のZIP（xlsxの入れ物）。外部ライブラリを読み込まないため自前で作る
+function zipStore(entries) {
+  var enc = new TextEncoder(), out = [], central = [], offset = 0;
+  function le(value, size) { var a = []; for (var i = 0; i < size; i++) a.push((value >>> (8 * i)) & 255); return a; }
+  function push(list, bytes) { for (var i = 0; i < bytes.length; i++) list.push(bytes[i]); }
+  entries.forEach(function (e) {
+    var name = enc.encode(e[0]), data = enc.encode(e[1]);
+    // 展開に必要な版20・UTF-8・無圧縮・日付は1980-01-01固定
+    var common = [].concat(le(20, 2), le(0x800, 2), le(0, 2), le(0, 2), le(0x21, 2), le(crc32(data), 4), le(data.length, 4), le(data.length, 4), le(name.length, 2), le(0, 2));
+    push(out, le(0x04034b50, 4)); push(out, common); push(out, name); push(out, data);
+    push(central, le(0x02014b50, 4)); push(central, le(20, 2)); push(central, common);
+    push(central, [].concat(le(0, 2), le(0, 2), le(0, 2), le(0, 4), le(offset, 4))); push(central, name);
+    offset = out.length;
+  });
+  var end = [].concat(le(0x06054b50, 4), le(0, 4), le(entries.length, 2), le(entries.length, 2), le(central.length, 4), le(offset, 4), le(0, 2));
+  push(out, central); push(out, end);
+  return Uint8Array.from(out);
+}
+// 確認用Excel。列幅を合わせ、見出しを固定し、A4横1枚の幅に収めて印刷できるようにする。
+// 文字は数式ではなく文字列として書くので、購入者名が「=」で始まっても実行されない。
+function buildCheckXlsx(rows) {
+  var head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  var main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  var rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  var pkg = 'http://schemas.openxmlformats.org/package/2006/';
+  var type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
+  var cols = rows[0].map(function (_, c) {
+    return '<col min="' + (c + 1) + '" max="' + (c + 1) + '" width="' + columnWidth(rows, c) + '" customWidth="1"/>';
+  }).join('');
+  var body = rows.map(function (row, y) {
+    return '<row r="' + (y + 1) + '">' + row.map(function (v, x) {
+      var at = '<c r="' + String.fromCharCode(65 + x) + (y + 1) + '" s="' + (y ? 1 : 2) + '"';
+      return typeof v === 'number' ? at + '><v>' + v + '</v></c>'
+        : at + ' t="inlineStr"><is><t xml:space="preserve">' + xmlText(v) + '</t></is></c>';
+    }).join('') + '</row>';
+  }).join('');
+  var line = ['left', 'right', 'top', 'bottom'].map(function (k) { return '<' + k + ' style="thin"><color rgb="FFBFBFBF"/></' + k + '>'; }).join('');
+  var align = '<alignment vertical="center" wrapText="1"/>';
+  return zipStore([
+    ['[Content_Types].xml', head + '<Types xmlns="' + pkg + 'content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="' + type + 'sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="' + type + 'worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="' + type + 'styles+xml"/></Types>'],
+    ['_rels/.rels', head + '<Relationships xmlns="' + pkg + 'relationships"><Relationship Id="rId1" Type="' + rel + '/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ['xl/workbook.xml', head + '<workbook xmlns="' + main + '" xmlns:r="' + rel + '"><sheets><sheet name="確認用" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+    ['xl/_rels/workbook.xml.rels', head + '<Relationships xmlns="' + pkg + 'relationships"><Relationship Id="rId1" Type="' + rel + '/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="' + rel + '/styles" Target="styles.xml"/></Relationships>'],
+    ['xl/styles.xml', head + '<styleSheet xmlns="' + main + '"><fonts count="2"><font><sz val="11"/><name val="游ゴシック"/></font><font><b/><sz val="11"/><name val="游ゴシック"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F2"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/></border><border>' + line + '</border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1">' + align + '</xf><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">' + align + '</xf></cellXfs><cellStyles count="1"><cellStyle name="標準" xfId="0" builtinId="0"/></cellStyles></styleSheet>'],
+    ['xl/worksheets/sheet1.xml', head + '<worksheet xmlns="' + main + '"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>' + cols + '</cols><sheetData>' + body + '</sheetData><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>'],
+  ]);
 }
 
 var PREF_RE = /^(北海道|東京都|京都府|大阪府|(?:青森|岩手|宮城|秋田|山形|福島|茨城|栃木|群馬|埼玉|千葉|神奈川|新潟|富山|石川|福井|山梨|長野|岐阜|静岡|愛知|三重|滋賀|兵庫|奈良|和歌山|鳥取|島根|岡山|広島|山口|徳島|香川|愛媛|高知|福岡|佐賀|長崎|熊本|大分|宮崎|鹿児島|沖縄)県)/;
@@ -186,7 +255,7 @@ function prefCity(address) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, lineItemsFromNode, totalQuantity, buildCheckFiles, prefCity };
+  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, lineItemsFromNode, totalQuantity, buildCheckTables, buildCheckXlsx, columnWidth, prefCity };
   return;
 }
 
@@ -361,8 +430,8 @@ function isPaymentWaiting(o) {
   return /支払(?:い)?待ち|STATUS_WAITING_PAYMENT/.test(o.status || '');
 }
 
-function downloadBytes(bytes, filename) {
-  var blob = new Blob([bytes], { type: 'text/csv' });
+function downloadBytes(bytes, filename, type) {
+  var blob = new Blob([bytes], { type: type || 'text/csv' });
   var url = URL.createObjectURL(blob);
   var a = document.createElement('a');
   a.href = url; a.download = filename;
@@ -472,14 +541,14 @@ function onCreateCsv() {
   }
   try {
     var files = buildCsvFiles(ok);
-    var checkFiles = buildCheckFiles(ok);
+    var checkFiles = buildCheckTables(ok);
     var now = new Date();
     var stamp = now.getFullYear() + ('0' + (now.getMonth() + 1)).slice(-2) + ('0' + now.getDate()).slice(-2)
       + '-' + ('0' + now.getHours()).slice(-2) + ('0' + now.getMinutes()).slice(-2);
     files.forEach(function (f, i) {
       var name = 'clickpost-matome-' + stamp + (files.length > 1 ? '-' + (i + 1) + 'of' + files.length : '') + '.csv';
       downloadBytes(encodeShiftJis(f.text), name);
-      downloadBytes(new TextEncoder().encode(checkFiles[i].text), 'check-' + name.replace('clickpost-matome-', ''));
+      downloadBytes(buildCheckXlsx(checkFiles[i].rows), 'check-' + name.replace('clickpost-matome-', '').replace('.csv', '.xlsx'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     });
     var unknown = ok.filter(function (o) { return !o.products.length || !o.quantity; });
     // 確認用リスト（ニックネーム・都道府県+市区町村のみ。宛先全文は入れない）
@@ -487,7 +556,7 @@ function onCreateCsv() {
       return (i + 1) + '. ' + o.buyer + ' → ' + o.name + ' ／ ' + prefCity(o.address) + ' ／ ' + o.id;
     }).join('\n');
     setStatus('CSVを作成しました: ' + ok.length + '件（申込用 ' + files.length + 'ファイル＋確認用 ' + checkFiles.length + 'ファイル）。'
-      + '\nアップロードするのは「clickpost-matome-」で始まるファイルだけです。「check-」は商品名・数量の確認用です。'
+      + '\nアップロードするのは「clickpost-matome-」で始まるファイルだけです。「check-」は商品名・数量の確認用Excelです。'
       + (unknown.length ? '\n⚠ 商品名か数量を読み取れなかった注文が ' + unknown.length + '件あります。注文画面で確認してください。' : '')
       + '\nクリックポスト「まとめ申込」でアップロードしてください: https://clickpost.jp/labels/multiple_upload'
       + (errors.length ? '\n除外 ' + errors.length + '件:\n' + errors.join('\n') : '')
