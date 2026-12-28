@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops｜らくらく集荷・40面ラベル
 // @namespace    fc-buppan/shops-rakuraku-pickup
-// @version      1.1.0
+// @version      1.1.1
 // @description  注文一覧の全ページかららくらく便の発送待ちを抽出。公式画面で1件ずつ集荷申し込み後、確認した送り状番号・商品・ニックネームをA4 40面に。自動確定・外部送信なし。
 // @match        https://mercari-shops.com/seller/shops/*
 // @grant        GM.getTab
@@ -16,7 +16,7 @@
   'use strict';
   // 通常のヤマト集荷・営業所持込・クリックポスト・発送待ちまとめとは別の補助。
   // 読み取るのは表示された注文表と取引画面の項目だけ。通信APIや発送・申込ボタンの自動操作なし。
-  const VERSION = '1.1.0';
+  const VERSION = '1.1.1';
   const KEY = 'rakurakuPickupTabV1', TTL = 3 * 60 * 60 * 1000, CAP = 150;
   const ORIGIN = 'https://mercari-shops.com';
   const oneLine = s => String(s ?? '').replace(/[\u0000-\u001f\u007f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+/g, ' ').trim();
@@ -499,11 +499,13 @@
           const reverse=dir==='next' ? 'prev' : 'next';
           const moved=!before || (snap?.ids!==before && snap?.ids!=='[]' && !off(snap?.[reverse]));
           const usable=!allPages || !snap?.unresolved && snap?.ids!=='[]';
-          if (snap && moved && usable && (!allPages || before || !snap.prev || !snap.next || !off(snap.prev) || !off(snap.next))) {
+          // 最初の表で前後とも押せないのは「1ページだけ」か「読み込み中」。3秒変わらなければ1ページだけとみなす。
+          const bothOff=allPages && !before && !!snap?.prev && !!snap?.next && off(snap.prev) && off(snap.next);
+          if (snap && moved && usable) {
             const sig=snap.sign+off(snap.next)+off(snap.prev);
             const t=performance.now();
             if (sig!==last) {last=sig;stableSince=t;}
-            else if (t-stableSince>=(before?520:300)) return snap;
+            else if (t-stableSince>=(bothOff?3000:before?520:300)) return snap;
           } else {last='';stableSince=0;}
           await delay(155);
         }
@@ -813,7 +815,7 @@
         node('div','① らくらく便の候補を抽出\n② 1件ずつ公式画面で集荷を依頼\n③ 送り状番号を照合して一括印刷','guide');
         button('全ページを読み込む',()=>readPages(true),'primary');
         button('このページのみ',()=>readPages(false),'sub');
-        node('div','1ページだけの場合やページ送りを確認できない場合は「このページのみ」。','fine');
+        node('div','ページ送りを確認できない場合は「このページのみ」。','fine');
       } else {
         stats();
         const current=act();
