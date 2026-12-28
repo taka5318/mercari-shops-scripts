@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops｜らくらく集荷・40面ラベル
 // @namespace    fc-buppan/shops-rakuraku-pickup
-// @version      1.3.0
+// @version      1.4.0
 // @description  注文一覧の全ページかららくらく便の発送待ちを抽出。公式画面で1件ずつ手続きした後、集荷の送り状番号やセブン‐イレブンの配送用バーコードを、商品・ニックネームと一緒に貯めて、A4 40面にまとめて印刷。自動確定・外部送信なし。
 // @match        https://mercari-shops.com/seller/shops/*
 // @grant        GM.getTab
@@ -18,7 +18,7 @@
   'use strict';
   // 通常のヤマト集荷・営業所持込・クリックポスト・発送待ちまとめとは別の補助。
   // 読み取るのは表示された注文表と取引画面の項目だけ。通信APIや発送・申込ボタンの自動操作なし。
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const KEY = 'rakurakuPickupTabV1', TTL = 3 * 60 * 60 * 1000, CAP = 150;
   const ORIGIN = 'https://mercari-shops.com';
   const oneLine = s => String(s ?? '').replace(/[\u0000-\u001f\u007f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+/g, ' ').trim();
@@ -1062,12 +1062,17 @@
         button('印刷していない',()=>finishPrint(false),'sub',answers);
       }
       if(!stash.labels.length) {node('div','貯めたラベルはまだありません。公式画面で集荷を依頼して送り状番号が出たとき、またはセブン‐イレブンの配送用バーコードが出たときに貯められます。','hint');return;}
-      const group=node('div','','fields');
-      const pos=field('印刷を始める面（1〜40）',stash.position,group,{type:'number',min:'1',max:'40',step:'1'});
+      // 用紙と同じ並びから、印刷を始める面を選ぶ
+      let start=stash.position;
+      const sheet=node('div','','sheetmap');sheet.setAttribute('role','group');sheet.setAttribute('aria-label','印刷を始める面');
+      node('b','▲ シートの上辺（この向きで給紙）','',sheet);
+      const cells=Array.from({length:40},(_,i)=>{
+        const cell=button(String(i+1),async()=>{start=i+1;counts();await mutate(s=>{s.position=start;});},'cell',sheet);
+        cell.setAttribute('aria-label',(i+1)+'番目の面から');return cell;
+      });
       const hint=node('div','','fine');
       const sel=()=>stash.labels.filter(chosen);
       const preview=button('まとめて印刷',async()=>{
-        const start=Number(pos.value);grid(0,start);
         const labels=sel();
         if(!labels.length) throw Error('印刷するラベルを選んでください。');
         if(!labels.every(l=>validLabel(l) && productText(l.product) && (mayPrint(l.nick) || isSeven(l) && !l.nick)) || unique(labels.map(a=>a.no)).length!==labels.length) throw Error('番号または内容を再確認してください。');
@@ -1075,8 +1080,9 @@
         printView=previewWindow(labels,start,()=>finishPrint(true)); // 別窓を許可してもらうため、保存より先に開く
         await mutate(s=>{s.position=start;s.last={nos:labels.map(l=>l.no),start};});render();
       },'primary');
+      const paper=node('details','','paper');node('summary','用紙の入れ方（▲側を先に給紙）','',paper);
+      node('div','印刷面が上か下かはプリンターで逆になります。最初は普通紙で試し刷りし、位置と裏表を確かめてからラベルシートを入れてください。印刷は「実際のサイズ（100%）」・余白なしで。','',paper);
       const tools=node('div','','actions');
-      button('1面から（新しい用紙）',()=>{pos.value='1';counts();},'sub',tools);
       const toggle=button('',()=>{
         const on=sel().length>0;
         stash.labels.forEach(l=>pick.set(l.no,!on && !l.printed));
@@ -1084,11 +1090,15 @@
       },'sub',tools);
       const boxes=[];
       function counts(){
-        const start=Number(pos.value), n=sel().length;
-        const valid=Number.isInteger(start) && start>0 && start<=40;
-        preview.disabled=!valid || !n;preview.textContent=n?n+'枚をまとめて印刷':'印刷するラベルを選ぶ';
+        const n=sel().length;
+        cells.forEach((cell,i)=>{
+          cell.classList.toggle('start',i+1===start);cell.classList.toggle('used',i+1>start && i+1<start+n);
+          cell.setAttribute('aria-pressed',String(i+1===start));
+        });
+        preview.disabled=!n;preview.textContent=n?n+'枚をまとめて印刷':'印刷するラベルを選ぶ';
         toggle.textContent=n?'全部はずす':'未印刷を全部えらぶ';
-        hint.textContent=!valid?'開始位置を1〜40で指定してください。':n?'左上から右へ、'+start+'番目の面から。A4 '+Math.ceil((n+start-1)/40)+'枚。印刷後、次の開始位置は自動で進みます。':'';
+        const pages=Math.ceil((n+start-1)/40);
+        hint.textContent=n?'赤い面から'+n+'枚分（色の付いた面）に印刷します。'+(pages>1?'続きは新しい用紙の1番目から。A4 '+pages+'枚。':'')+'印刷後、次の面へ自動で進みます。':start+'番目の面から印刷します。';
       }
       const cards=node('div','','orders');
       // 未印刷を先に、貯めた順で並べる
@@ -1109,7 +1119,7 @@
           render();
         },'sub',buttons);
       });
-      pos.addEventListener('input',counts);counts();
+      counts();
       const printed=stash.labels.length-waiting().length;
       if(printed) button('印刷済みの'+printed+'枚を消す',async()=>{
         if(!confirm('印刷済みの'+printed+'枚を一覧から消します。もう一度印刷できなくなります。')) return;
@@ -1239,6 +1249,7 @@
     '.body{padding:14px;display:grid;gap:11px;max-height:min(76vh,calc(100dvh - 160px));overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;scrollbar-width:thin}.body>*{min-width:0}.actions{flex-wrap:wrap}.sub{min-height:30px;font-size:12px}h3{font-size:17px;margin:0}.guide{font-weight:600;white-space:pre-line;line-height:2}',
     '.stats>div{display:grid;flex:1;text-align:center;border-right:1px solid #e3e9ec}.stats>div:last-child{border:none}.stats b{font-size:19px;font-variant-numeric:tabular-nums}.stats span,.fine{font-size:11.5px;color:#526270}.tabs{background:#f0f4f6;border-radius:9px;padding:3px}.tabs button{flex:1;border:none;background:transparent;font-size:12px}.tabs .selected{color:#075f56;background:white;box-shadow:0 1px 4px #223c5422}',
     '.hint,.notice,.warn,.progress{background:#edf6f8;padding:10px 12px;border-radius:9px}.notice,.warn{background:#fff3d9;color:#7a4104}.title{font-size:13px}.badge{white-space:nowrap;font-size:11px;background:#e9f6ef;color:#076655;padding:2px 7px;border-radius:5px}.warning{background:#fff3d9;color:#814708}.orders{max-height:37vh;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}.order{border-bottom:1px solid #e0e6ec;padding:10px 3px;display:grid;gap:5px}.product{font-size:13px}.slip{font-variant-numeric:tabular-nums;font-size:16px;background:#f2f4f7;font-weight:700;text-align:center;padding:9px;border-radius:8px}.ready{color:#065d50;background:#e5f6ee}.fields{display:grid;gap:8px}.field span{display:block;font-size:12px;font-weight:bold;margin-bottom:3px}.field input{background:white;padding:7px 8px;width:100%;border:1px solid #c2cfd8;border-radius:7px}.check{display:flex;gap:7px;align-items:flex-start;font-size:12px}.check input{flex:none;width:17px;height:17px;margin:2px 0;accent-color:#086d60}.between .check{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;cursor:pointer}.badge.done{background:#eceff2;color:#526270}',
+    '.sheetmap{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;border:2px solid #132e40;border-radius:6px;padding:7px}.sheetmap b{grid-column:1/-1;text-align:center;font-size:13px}.sheetmap .cell{min-height:24px;padding:0;font-size:11.5px;font-weight:400;border:1px solid #a9b6c0;border-radius:3px;font-variant-numeric:tabular-nums}.sheetmap .used{background:#fbdcda;border-color:#e9a5a2}.sheetmap .start,.sheetmap .start:hover:not(:disabled){background:#d9302c;border-color:#d9302c;color:#fff;font-weight:700}.paper{font-size:12px;background:#fff8e1;border:1px solid #ffe082;border-radius:8px;padding:7px 10px}.paper summary{cursor:pointer;font-weight:600}',
     '.ask{display:grid;gap:8px;background:#fff3d9;border:1px solid #efc876;padding:11px 12px;border-radius:9px;color:#5e3503}.ask .yes{width:auto;flex:1}',
   ].join('\n');
 

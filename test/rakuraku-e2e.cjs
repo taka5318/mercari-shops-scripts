@@ -107,6 +107,7 @@ async function main() {
   const page = await open(context);
   const panel = page.locator('#rakuraku-tab-40');
   const btn = name => panel.getByRole('button', { name });
+  const face = n => panel.getByRole('button', { name: n + '番目の面から', exact: true });
   // selectOption は本人の操作（isTrusted）にならないので、キーボードで選ぶ
   const choose = async (p, sel, value) => {
     await p.focus(sel);
@@ -169,14 +170,21 @@ async function main() {
   });
 
   const print = async (start, count) => {
-    if (start) await panel.locator('input[type=number]').fill(String(start));
+    if (start) await face(start).click();
     const [win] = await Promise.all([context.waitForEvent('page'), btn(count + '枚をまとめて印刷').click()]);
     await win.locator('.face').first().waitFor();
     return win;
   };
   await step('39番目の面からまとめて印刷し、印刷済みと次の開始位置を記録する', async () => {
     await btn('貯めたラベル').click();
+    // 選んだ面と、今回印刷する面に色が付く。選んだ面は開き直しても残る
+    const marked = cls => panel.locator('.sheetmap .' + cls).allTextContents();
+    assert.deepEqual([await panel.locator('.sheetmap .cell').count(), await marked('start'), await marked('used')], [40, ['1'], ['2']]);
+    await face(6).click();
+    assert.deepEqual([await marked('start'), await marked('used')], [['6'], ['7']]);
     await shot(page, '4-labels');
+    await btn('候補一覧').click(); await btn('貯めたラベル').click();
+    assert.deepEqual(await marked('start'), ['6']);
     const win = await print(39, 2);
     assert.deepEqual(await win.locator('.way').allTextContents(), [show(1), show(2)]);
     assert.deepEqual(await win.locator('.face').evaluateAll(a => a.map(x => [x.style.left, x.style.top])), [['105mm', '267.3mm'], ['157.5mm', '267.3mm']]);
