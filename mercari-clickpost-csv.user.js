@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops｜クリックポストまとめ申込CSV作成
 // @namespace    fc-buppan/clickpost-csv
-// @version      1.4.0
+// @version      1.5.0
 // @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @downloadURL  https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）と、同じ並び順の確認用Excel（住所・商品名・数量つき）をダウンロードします。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
@@ -14,7 +14,7 @@
 (function () {
 'use strict';
 
-var VERSION = '1.4.0';
+var VERSION = '1.5.0';
 var PANEL_ID = 'fc-clickpost-csv-panel';
 var MAX_PER_FILE = 40;
 var CSV_HEADER = ['お届け先郵便番号', 'お届け先氏名', 'お届け先敬称', 'お届け先住所1行目', 'お届け先住所2行目', 'お届け先住所3行目', 'お届け先住所4行目', '内容品'];
@@ -444,6 +444,70 @@ function downloadBytes(bytes, filename, type) {
 
 /* ================= パネル ================= */
 
+// つかむ所（handle）をドラッグして box を動かす。位置だけをこのブラウザに保存し、画面の外へは出さない。
+// ダブルクリックで元の位置に戻す。place(null) は初期位置、place({left,top}) は指定位置。
+function makeMovable(box, root, handle, key, place) {
+  var want = null, drag = null, moved = false;
+  try {
+    var saved = JSON.parse(localStorage.getItem(key));
+    if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) want = { left: saved.left, top: saved.top };
+  } catch (e) {}
+  function apply() {
+    if (!want) { place(null); return null; }
+    var r = box.getBoundingClientRect(), view = document.documentElement;
+    var at = {
+      left: Math.max(0, Math.min(want.left, view.clientWidth - r.width)),
+      top: Math.max(0, Math.min(want.top, window.innerHeight - r.height)),
+    };
+    place(at);
+    return at;
+  }
+  function grip(e) {
+    var h = e.target.closest && e.target.closest(handle);
+    var b = h && e.target.closest('button');
+    return h && (!b || b === h) ? h : null; // 見出しの中のボタンは普通に押せるようにする
+  }
+  root.addEventListener('pointerdown', function (e) {
+    moved = false;
+    var h = e.button === 0 && grip(e);
+    if (!h) return;
+    var r = box.getBoundingClientRect();
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: r.left, top: r.top };
+    try { h.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+  window.addEventListener('pointermove', function (e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!moved && Math.abs(dx) + Math.abs(dy) < 6) return;
+    moved = true;
+    want = { left: drag.left + dx, top: drag.top + dy };
+    apply();
+  });
+  function finish(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag = null;
+    if (!moved) return;
+    want = apply();
+    try { localStorage.setItem(key, JSON.stringify(want)); } catch (err) {}
+  }
+  window.addEventListener('pointerup', finish);
+  window.addEventListener('pointercancel', finish);
+  // 動かした直後のクリックでボタンが押されないようにする
+  root.addEventListener('click', function (e) {
+    if (moved) { moved = false; e.preventDefault(); e.stopImmediatePropagation(); }
+  }, true);
+  root.addEventListener('dblclick', function (e) {
+    var h = grip(e);
+    if (!h || h.tagName === 'BUTTON') return;
+    want = null;
+    try { localStorage.removeItem(key); } catch (err) {}
+    apply();
+  });
+  window.addEventListener('resize', apply);
+  new ResizeObserver(apply).observe(box);
+  apply();
+}
+
 var state = { orders: new Map(), selected: new Set(), scanning: false };
 
 function render() {
@@ -576,7 +640,7 @@ function mount() {
     + 'background:#fff;color:#222;border:2px solid #781923;border-radius:10px;padding:12px;box-shadow:0 4px 18px rgba(0,0,0,.25);'
     + 'font:13px/1.5 -apple-system,"Hiragino Sans","Noto Sans JP",sans-serif';
   panel.innerHTML =
-    '<div style="font-weight:700;font-size:14px">📦 クリックポストまとめ申込CSV作成 v' + VERSION + '</div>'
+    '<div data-fc="grip" title="ドラッグで移動・ダブルクリックで元の位置" style="position:sticky;top:-12px;z-index:1;margin:-12px -12px 0;padding:12px 12px 6px;background:#fff;font-weight:700;font-size:14px;cursor:move;user-select:none;touch-action:none">📦 クリックポストまとめ申込CSV作成 v' + VERSION + '</div>'
     + '<div data-fc="summary" style="margin:6px 0;color:#444"></div>'
     + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">'
     + '<button type="button" data-fc="scan" style="padding:6px 10px;cursor:pointer">注文を読み取る（全ページ）</button>'
@@ -589,6 +653,12 @@ function mount() {
     + '<button type="button" data-fc="create" style="margin-top:8px;padding:8px 14px;cursor:pointer;font-weight:700">CSVを作成してダウンロード（申込用＋確認用）</button>'
     + '<div data-fc="status" style="margin-top:8px;white-space:pre-wrap"></div>';
   document.body.appendChild(panel);
+  makeMovable(panel, panel, '[data-fc="grip"]', 'fcClickpostCsvPanelPos', function (at) {
+    panel.style.left = at ? at.left + 'px' : 'auto';
+    panel.style.top = at ? at.top + 'px' : 'auto';
+    panel.style.right = at ? 'auto' : '12px';
+    panel.style.bottom = at ? 'auto' : '12px';
+  });
   panel.querySelector('[data-fc="scan"]').addEventListener('click', onScan);
   panel.querySelector('[data-fc="create"]').addEventListener('click', onCreateCsv);
   panel.querySelector('[data-fc="sel-undet"]').addEventListener('click', function () {

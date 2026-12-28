@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         メルカリShops｜らくらく集荷・40面ラベル
 // @namespace    fc-buppan/shops-rakuraku-pickup
-// @version      1.0.3
+// @version      1.1.0
 // @description  注文一覧の全ページかららくらく便の発送待ちを抽出。公式画面で1件ずつ集荷申し込み後、確認した送り状番号・商品・ニックネームをA4 40面に。自動確定・外部送信なし。
 // @match        https://mercari-shops.com/seller/shops/*
 // @grant        GM.getTab
@@ -16,6 +16,7 @@
   'use strict';
   // 通常のヤマト集荷・営業所持込・クリックポスト・発送待ちまとめとは別の補助。
   // 読み取るのは表示された注文表と取引画面の項目だけ。通信APIや発送・申込ボタンの自動操作なし。
+  const VERSION = '1.1.0';
   const KEY = 'rakurakuPickupTabV1', TTL = 3 * 60 * 60 * 1000, CAP = 150;
   const ORIGIN = 'https://mercari-shops.com';
   const oneLine = s => String(s ?? '').replace(/[\u0000-\u001f\u007f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+/g, ' ').trim();
@@ -337,6 +338,69 @@
     sel.dispatchEvent(new Event('change',{bubbles:true}));
   }
   const tabReady=()=> typeof GM!=='undefined' && typeof GM.getTab==='function' && typeof GM.saveTab==='function';
+  // つかむ所（handle）をドラッグして box を動かす。位置だけをこのブラウザに保存し、画面の外へは出さない。
+  // ダブルクリックで元の位置に戻す。place(null) は初期位置、place({left,top}) は指定位置。
+  function makeMovable(box, root, handle, key, place) {
+    var want = null, drag = null, moved = false;
+    try {
+      var saved = JSON.parse(localStorage.getItem(key));
+      if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) want = { left: saved.left, top: saved.top };
+    } catch (e) {}
+    function apply() {
+      if (!want) { place(null); return null; }
+      var r = box.getBoundingClientRect(), view = document.documentElement;
+      var at = {
+        left: Math.max(0, Math.min(want.left, view.clientWidth - r.width)),
+        top: Math.max(0, Math.min(want.top, window.innerHeight - r.height)),
+      };
+      place(at);
+      return at;
+    }
+    function grip(e) {
+      var h = e.target.closest && e.target.closest(handle);
+      var b = h && e.target.closest('button');
+      return h && (!b || b === h) ? h : null; // 見出しの中のボタンは普通に押せるようにする
+    }
+    root.addEventListener('pointerdown', function (e) {
+      moved = false;
+      var h = e.button === 0 && grip(e);
+      if (!h) return;
+      var r = box.getBoundingClientRect();
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: r.left, top: r.top };
+      try { h.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    window.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 6) return;
+      moved = true;
+      want = { left: drag.left + dx, top: drag.top + dy };
+      apply();
+    });
+    function finish(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      drag = null;
+      if (!moved) return;
+      want = apply();
+      try { localStorage.setItem(key, JSON.stringify(want)); } catch (err) {}
+    }
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    // 動かした直後のクリックでボタンが押されないようにする
+    root.addEventListener('click', function (e) {
+      if (moved) { moved = false; e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+    root.addEventListener('dblclick', function (e) {
+      var h = grip(e);
+      if (!h || h.tagName === 'BUTTON') return;
+      want = null;
+      try { localStorage.removeItem(key); } catch (err) {}
+      apply();
+    });
+    window.addEventListener('resize', apply);
+    new ResizeObserver(apply).observe(box);
+    apply();
+  }
   async function boot() {
     if (window!==window.top || location.origin!==ORIGIN || document.getElementById('rakuraku-tab-40')) return;
     let session=null, store={}, busy=false, scanning=null, folded=true, info='', panel=null, pollTimer=0;
@@ -354,6 +418,12 @@
     const frame=node('div','','',shadow);
     frame.setAttribute('lang','ja');
     document.body.append(host);
+    // :host の !important が優先されるので、位置はCSS変数で渡す
+    makeMovable(host,shadow,'.top,.fab','rakurakuPickupPanelPos',at=>{
+      const set=(k,v)=>host.style.setProperty('--fc-'+k,v);
+      set('left',at?at.left+'px':'auto');set('top',at?at.top+'px':'auto');
+      set('right',at?'auto':'18px');set('bottom',at?'auto':'82px');
+    });
     try { if (activeTabOK) store=await GM.getTab() || {}; } catch {activeTabOK=false;}
     const get = id => session?.rows.find(a=>a.id===id);
     const act = () => get(here()?.order);
@@ -727,8 +797,8 @@
         op.setAttribute('aria-label','らくらく集荷・40面を開く');return;
       }
       panel=node('section','','panel',frame);
-      const top=node('div','','top');
-      node('b','らくらく集荷　/　40面','',top);
+      const top=node('div','','top');top.title='ドラッグで移動・ダブルクリックで元の位置';
+      node('b','らくらく集荷　/　40面　v'+VERSION,'',top);
       if (!scanning) button('閉じる',()=>{folded=true;render();},'close',top);
       const body=node('div','','body');panel=body;
       const note=node('div',info,'notice');note.setAttribute('role','status');note.hidden=!info;
@@ -813,11 +883,11 @@
   }
 
   const CSS = [
-    ':host{all:initial!important;position:fixed!important;z-index:2147483624!important;right:18px!important;bottom:82px!important;max-width:calc(100vw - 24px)!important;color-scheme:light!important}',
+    ':host{all:initial!important;position:fixed!important;z-index:2147483624!important;left:var(--fc-left,auto)!important;top:var(--fc-top,auto)!important;right:var(--fc-right,18px)!important;bottom:var(--fc-bottom,82px)!important;max-width:calc(100vw - 24px)!important;color-scheme:light!important}',
     '*{box-sizing:border-box} [hidden]{display:none!important} .panel,.fab{box-shadow:0 8px 36px #06173045} .panel{font:13px/1.55 "Yu Gothic UI","Meiryo","Noto Sans CJK JP",sans-serif;width:min(377px,calc(100vw - 24px));background:#fff;color:#182637;border:1px solid #dde4ec;border-radius:16px;overflow:hidden}',
     'button,input{font:inherit;color:#203349} button{cursor:pointer;min-height:34px;border-radius:8px;border:1px solid #d6e0e7;background:white;padding:6px 10px;font-weight:600}button:hover:not(:disabled){background:#edf4f7}button:focus-visible,input:focus-visible{outline:3px solid #efab39;outline-offset:2px}button:disabled{opacity:.5;cursor:default}',
     '.fab,.primary{border:none;color:#fff;background:#086d60}.fab{border-radius:24px;padding:12px 17px;font:700 14px/1.4 "Yu Gothic UI",Meiryo,sans-serif}.primary{width:100%;padding:11px;font-size:14px}.fab:hover:not(:disabled),.primary:hover:not(:disabled){background:#05584d}',
-    '.top,.between,.actions,.tabs,.stats{display:flex;align-items:center;gap:6px}.top,.between{justify-content:space-between}.top{padding:11px 15px;background:#132e40;color:#fff;font-size:15px}.close{background:#ffffff0e;color:#fff;border:1px solid #ffffff35;font-size:12px;min-height:30px}.close:hover:not(:disabled){background:#ffffff26}',
+    '.top,.between,.actions,.tabs,.stats{display:flex;align-items:center;gap:6px}.top,.between{justify-content:space-between}.top{padding:11px 15px;background:#132e40;color:#fff;font-size:15px;cursor:move}.top,.fab{user-select:none;touch-action:none}.close{background:#ffffff0e;color:#fff;border:1px solid #ffffff35;font-size:12px;min-height:30px}.close:hover:not(:disabled){background:#ffffff26}',
     '.body{padding:14px;display:grid;gap:11px;max-height:min(76vh,calc(100dvh - 160px));overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;scrollbar-width:thin}.body>*{min-width:0}.actions{flex-wrap:wrap}.sub{min-height:30px;font-size:12px}h3{font-size:17px;margin:0}.guide{font-weight:600;white-space:pre-line;line-height:2}',
     '.stats>div{display:grid;flex:1;text-align:center;border-right:1px solid #e3e9ec}.stats>div:last-child{border:none}.stats b{font-size:19px;font-variant-numeric:tabular-nums}.stats span,.fine{font-size:11.5px;color:#526270}.tabs{background:#f0f4f6;border-radius:9px;padding:3px}.tabs button{flex:1;border:none;background:transparent;font-size:12px}.tabs .selected{color:#075f56;background:white;box-shadow:0 1px 4px #223c5422}',
     '.hint,.notice,.warn,.progress{background:#edf6f8;padding:10px 12px;border-radius:9px}.notice,.warn{background:#fff3d9;color:#7a4104}.title{font-size:13px}.badge{white-space:nowrap;font-size:11px;background:#e9f6ef;color:#076655;padding:2px 7px;border-radius:5px}.warning{background:#fff3d9;color:#814708}.orders{max-height:37vh;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}.order{border-bottom:1px solid #e0e6ec;padding:10px 3px;display:grid;gap:5px}.product{font-size:13px}.slip{font-variant-numeric:tabular-nums;font-size:16px;background:#f2f4f7;font-weight:700;text-align:center;padding:9px;border-radius:8px}.ready{color:#065d50;background:#e5f6ee}.fields{display:grid;gap:8px}.field span{display:block;font-size:12px;font-weight:bold;margin-bottom:3px}.field input{background:white;padding:7px 8px;width:100%;border:1px solid #c2cfd8;border-radius:7px}.check{display:flex;gap:7px;align-items:flex-start;font-size:12px}.check input{flex:none;width:17px;height:17px;margin:2px 0;accent-color:#086d60}',
