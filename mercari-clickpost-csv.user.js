@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         メルカリShops｜クリックポストまとめ申込CSV作成
 // @namespace    fc-buppan/clickpost-csv
-// @version      1.1.1
+// @version      1.2.0
 // @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @downloadURL  https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
-// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）をダウンロードします。お試しで右端（9・10列目）に商品名・数量を足せます。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
+// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）と、同じ並び順の確認用CSV（商品名・数量つき）をダウンロードします。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
 // @author       Muse
 // @match        https://mercari-shops.com/seller/shops/*/orders*
 // @grant        none
@@ -14,10 +14,13 @@
 (function () {
 'use strict';
 
-var VERSION = '1.1.1';
+var VERSION = '1.2.0';
 var PANEL_ID = 'fc-clickpost-csv-panel';
 var MAX_PER_FILE = 40;
 var CSV_HEADER = ['お届け先郵便番号', 'お届け先氏名', 'お届け先敬称', 'お届け先住所1行目', 'お届け先住所2行目', 'お届け先住所3行目', 'お届け先住所4行目', '内容品'];
+// ラベルとの照合用。申込用に列を足すとクリックポストに拒否される（2026-12-28 実機:
+// 見出しを足すと「ヘッダー情報は変更しないでください。」、データ行だけでも「列の数が不正です。」）ので別ファイルにする。
+var CHECK_HEADER = ['No', '受取人', 'ニックネーム', '商品名', '数量', '注文番号'];
 
 /* ================= 純粋ロジック（単体テスト対象） ================= */
 
@@ -114,13 +117,12 @@ function buildCsvText(rows) {
   return lines.join('\r\n') + '\r\n';
 }
 
-// 40件ごとに分割して [{text, count}] を返す。withExtra ならデータ行の右端（9・10列目）に商品名・数量を足す。
-// 見出しにも足すと「ヘッダー情報は変更しないでください。」で拒否される（2026-12-28 実機）ので、見出しは8列のまま。
-function buildCsvFiles(orders, withExtra) {
+// 40件ごとに分割して [{text, count}] を返す
+function buildCsvFiles(orders) {
   var files = [];
   for (var i = 0; i < orders.length; i += MAX_PER_FILE) {
     var chunk = orders.slice(i, i + MAX_PER_FILE);
-    files.push({ text: buildCsvText(chunk.map(function (o) { return withExtra ? toCsvRow(o).concat(extraCells(o)) : toCsvRow(o); })), count: chunk.length });
+    files.push({ text: buildCsvText(chunk.map(toCsvRow)), count: chunk.length });
   }
   return files;
 }
@@ -152,13 +154,24 @@ function totalQuantity(items) {
   return items.reduce(function (sum, it) { return sum + it.quantity; }, 0);
 }
 
-// 右端に足す2列。照合用なので、Shift-JISに無い文字は「〓」、区切りと紛れる , と " は全角にして申込を止めない。
-function extraCells(order) {
-  var map = buildSjisMap();
-  var name = Array.from((order.products || []).join(' / ').replace(/\s+/g, ' ').trim(), function (ch) {
-    return ch === ',' ? '，' : ch === '"' ? '”' : map.has(ch) ? ch : '〓';
-  }).join('');
-  return [name || '(商品名未取得)', order.quantity ? String(order.quantity) : '不明'];
+// 購入者が決めた文字列を Excel が数式として実行しないよう、先頭に ' を付ける
+function plainCell(v) {
+  var s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+// 確認用CSV。並び順と40件ごとの区切りは buildCsvFiles と同じ。
+// 絵文字入りのニックネームや商品名も残せるよう、BOM付きUTF-8（Excelで開ける）にする。
+function buildCheckFiles(orders) {
+  var files = [];
+  for (var i = 0; i < orders.length; i += MAX_PER_FILE) {
+    var lines = [CHECK_HEADER.join(',')];
+    orders.slice(i, i + MAX_PER_FILE).forEach(function (o, n) {
+      lines.push([n + 1, o.name, o.buyer, (o.products || []).join(' / ') || '(商品名未取得)', o.quantity || '不明', o.id]
+        .map(plainCell).map(csvEscape).join(','));
+    });
+    files.push({ text: '\uFEFF' + lines.join('\r\n') + '\r\n', count: lines.length - 1 });
+  }
+  return files;
 }
 
 var PREF_RE = /^(北海道|東京都|京都府|大阪府|(?:青森|岩手|宮城|秋田|山形|福島|茨城|栃木|群馬|埼玉|千葉|神奈川|新潟|富山|石川|福井|山梨|長野|岐阜|静岡|愛知|三重|滋賀|兵庫|奈良|和歌山|鳥取|島根|岡山|広島|山口|徳島|香川|愛媛|高知|福岡|佐賀|長崎|熊本|大分|宮崎|鹿児島|沖縄)県)/;
@@ -173,7 +186,7 @@ function prefCity(address) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, extraCells, lineItemsFromNode, totalQuantity, prefCity };
+  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, lineItemsFromNode, totalQuantity, buildCheckFiles, prefCity };
   return;
 }
 
@@ -458,23 +471,24 @@ function onCreateCsv() {
     return;
   }
   try {
-    var withExtra = panel.querySelector('[data-fc="extra"]').checked;
-    var files = buildCsvFiles(ok, withExtra);
+    var files = buildCsvFiles(ok);
+    var checkFiles = buildCheckFiles(ok);
     var now = new Date();
     var stamp = now.getFullYear() + ('0' + (now.getMonth() + 1)).slice(-2) + ('0' + now.getDate()).slice(-2)
       + '-' + ('0' + now.getHours()).slice(-2) + ('0' + now.getMinutes()).slice(-2);
     files.forEach(function (f, i) {
-      var name = 'clickpost-matome-' + (withExtra ? 'test-data10col-' : '') + stamp + (files.length > 1 ? '-' + (i + 1) + 'of' + files.length : '') + '.csv';
+      var name = 'clickpost-matome-' + stamp + (files.length > 1 ? '-' + (i + 1) + 'of' + files.length : '') + '.csv';
       downloadBytes(encodeShiftJis(f.text), name);
+      downloadBytes(new TextEncoder().encode(checkFiles[i].text), 'check-' + name.replace('clickpost-matome-', ''));
     });
     var unknown = ok.filter(function (o) { return !o.products.length || !o.quantity; });
     // 確認用リスト（ニックネーム・都道府県+市区町村のみ。宛先全文は入れない）
     var confirm = ok.map(function (o, i) {
       return (i + 1) + '. ' + o.buyer + ' → ' + o.name + ' ／ ' + prefCity(o.address) + ' ／ ' + o.id;
     }).join('\n');
-    setStatus('CSVを作成しました: ' + ok.length + '件（' + files.length + 'ファイル、Shift-JIS）。'
-      + (withExtra ? '\n【お試し】見出しは変えず、右端に商品名・数量を足しました。まず1件だけアップロードし、支払い前の確認画面で宛先と内容品を確かめてください。エラーになったらチェックを外して作り直してください。' : '')
-      + (withExtra && unknown.length ? '\n⚠ 商品名か数量を読み取れなかった注文が ' + unknown.length + '件あります。注文画面で確認してください。' : '')
+    setStatus('CSVを作成しました: ' + ok.length + '件（申込用 ' + files.length + 'ファイル＋確認用 ' + checkFiles.length + 'ファイル）。'
+      + '\nアップロードするのは「clickpost-matome-」で始まるファイルだけです。「check-」は商品名・数量の確認用です。'
+      + (unknown.length ? '\n⚠ 商品名か数量を読み取れなかった注文が ' + unknown.length + '件あります。注文画面で確認してください。' : '')
       + '\nクリックポスト「まとめ申込」でアップロードしてください: https://clickpost.jp/labels/multiple_upload'
       + (errors.length ? '\n除外 ' + errors.length + '件:\n' + errors.join('\n') : '')
       + '\n--- 確認用（CSVの並び順） ---\n' + confirm);
@@ -501,9 +515,8 @@ function mount() {
     + '<button type="button" data-fc="sel-none" style="padding:6px 10px;cursor:pointer">選択解除</button>'
     + '</div>'
     + '<label style="display:block;margin:6px 0">内容品 <input type="text" data-fc="item" value="玩具" maxlength="15" style="width:120px;padding:4px"></label>'
-    + '<label style="display:block;margin:6px 0;cursor:pointer"><input type="checkbox" data-fc="extra"> 【お試し】CSVの右端に商品名・数量を足す（照合用）</label>'
     + '<div data-fc="list" style="max-height:38vh;overflow:auto;border:1px solid #ddd;border-radius:6px;padding:6px"></div>'
-    + '<button type="button" data-fc="create" style="margin-top:8px;padding:8px 14px;cursor:pointer;font-weight:700">CSVを作成してダウンロード</button>'
+    + '<button type="button" data-fc="create" style="margin-top:8px;padding:8px 14px;cursor:pointer;font-weight:700">CSVを作成してダウンロード（申込用＋確認用）</button>'
     + '<div data-fc="status" style="margin-top:8px;white-space:pre-wrap"></div>';
   document.body.appendChild(panel);
   panel.querySelector('[data-fc="scan"]').addEventListener('click', onScan);

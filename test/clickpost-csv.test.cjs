@@ -1,4 +1,4 @@
-// クリックポストまとめ申込CSVの単体テスト（架空データ）。
+// クリックポストまとめ申込CSVと確認用CSVの単体テスト（架空データ）。
 //   node --test test/clickpost-csv.test.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -13,22 +13,21 @@ test('申込用CSVは公式の8列のまま（商品名・数量を混ぜない�
   assert.equal(lines[1], '1000001,試験 太郎1,様,東京都千代田区千代田1-1,,,,玩具');
 });
 
-test('お試し: データ行の右端に2列足しても、見出しと元の8列は変わらない', () => {
+test('確認用CSVは申込用と同じ順番・同じ40件区切り', () => {
   const orders = Array.from({ length: 41 }, (_, i) => order(i + 1));
-  const plain = core.buildCsvFiles(orders), extra = core.buildCsvFiles(orders, true);
-  assert.deepEqual(extra.map(f => f.count), [40, 1]);
-  extra.forEach((f, i) => {
-    const base = plain[i].text.trimEnd().split('\r\n');
-    assert.deepEqual(f.text.trimEnd().split('\r\n'), base.map((l, n) => l + (n ? ',試験商品 ×2,2' : '')));
-  });
+  const upload = core.buildCsvFiles(orders), check = core.buildCheckFiles(orders);
+  assert.deepEqual(check.map(f => f.count), [40, 1]);
+  const names = files => files.map(f => f.text.trimEnd().split('\r\n').slice(1).map(l => l.split(',')[1]));
+  assert.deepEqual(names(check), names(upload));
+  upload.forEach(f => f.text.trimEnd().split('\r\n').forEach(l => assert.equal(l.split(',').length, 8, '申込用は全行8列')));
+  assert.equal(check[1].text, '\uFEFFNo,受取人,ニックネーム,商品名,数量,注文番号\r\n1,試験 太郎41,購入者41,試験商品 ×2,2,order_T41\r\n');
 });
 
-test('お試し: 絵文字や , " があっても列がずれず Shift-JIS にできる', () => {
-  const o = order(1, { products: ['A,"B"\n🧸 ×1', 'C ×1'] });
-  assert.deepEqual(core.extraCells(o), ['A，”B” 〓 ×1 / C ×1', '2']);
-  const text = core.buildCsvFiles([o], true)[0].text;
-  assert.equal(new TextDecoder('shift_jis').decode(core.encodeShiftJis(text)), text);
-  assert.deepEqual(core.extraCells(order(1, { products: [], quantity: 0 })), ['(商品名未取得)', '不明']);
+test('確認用CSVは絵文字・カンマ・引用符を残し、数式と未取得を安全に出す', () => {
+  const line = o => core.buildCheckFiles([o])[0].text.split('\r\n')[1];
+  assert.equal(line(order(1, { buyer: 'くま🧸', products: ['A,"B"\nC ×1'] })), '1,試験 太郎1,くま🧸,"A,""B"" C ×1",2,order_T1');
+  assert.equal(line(order(1, { buyer: '=1+1' })), "1,試験 太郎1,'=1+1,試験商品 ×2,2,order_T1");
+  assert.equal(line(order(1, { products: [], quantity: 0 })), '1,試験 太郎1,購入者1,(商品名未取得),不明,order_T1');
 });
 
 test('個数は orderProducts、無ければ shippingSegments から読む', () => {
