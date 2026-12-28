@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         メルカリShops｜らくらく集荷・40面ラベル
 // @namespace    fc-buppan/shops-rakuraku-pickup
-// @version      1.2.0
-// @description  注文一覧の全ページかららくらく便の発送待ちを抽出。公式画面で1件ずつ集荷申し込み後、送り状番号・商品・ニックネームのラベルを貯めて、A4 40面にまとめて印刷。自動確定・外部送信なし。
+// @version      1.3.0
+// @description  注文一覧の全ページかららくらく便の発送待ちを抽出。公式画面で1件ずつ手続きした後、集荷の送り状番号やセブン‐イレブンの配送用バーコードを、商品・ニックネームと一緒に貯めて、A4 40面にまとめて印刷。自動確定・外部送信なし。
 // @match        https://mercari-shops.com/seller/shops/*
 // @grant        GM.getTab
 // @grant        GM.saveTab
@@ -18,7 +18,7 @@
   'use strict';
   // 通常のヤマト集荷・営業所持込・クリックポスト・発送待ちまとめとは別の補助。
   // 読み取るのは表示された注文表と取引画面の項目だけ。通信APIや発送・申込ボタンの自動操作なし。
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const KEY = 'rakurakuPickupTabV1', TTL = 3 * 60 * 60 * 1000, CAP = 150;
   const ORIGIN = 'https://mercari-shops.com';
   const oneLine = s => String(s ?? '').replace(/[\u0000-\u001f\u007f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+/g, ' ').trim();
@@ -112,15 +112,70 @@
     const pos = index + start - 1;
     return {page:Math.floor(pos/40), col:pos%4, row:Math.floor(pos%40/4)};
   }
+  // ---- セブン‐イレブンの配送用バーコード（Code 128） ----
+  // 公式の画像は番号2行が一緒に焼き込まれ、そのまま縮めると線が細くなる。線の並びだけを読み取り、検査数字が合ったものを描き直す。
+  const CODE128=('212222 222122 222221 121223 121322 131222 122213 122312 132212 221213 221312 231212 112232 122132 122231 113222 123122 123221 223211 221132 '+
+    '221231 213212 223112 312131 311222 321122 321221 312212 322112 322211 212123 212321 232121 111323 131123 131321 112313 132113 132311 211313 '+
+    '231113 231311 112133 112331 132131 113123 113321 133121 313121 211331 231131 213113 213311 213131 311123 311321 331121 312113 312311 332111 '+
+    '314111 221411 431111 111224 111422 121124 121421 141122 141221 112214 112412 122114 122411 142112 142211 241211 221114 413111 241112 134111 '+
+    '111242 121142 121241 114212 124112 124211 411212 421112 421211 212141 214121 412121 111143 111341 131141 114113 114311 411113 411311 113141 '+
+    '114131 311141 411131 211412 211214 211232').split(' ');
+  // 黒・白の幅（px）の並び → {code:中の数字, bars:線の並び(1〜4)}。読めない・検査数字が違う・数字以外が入るものは null。
+  function decode128(widths) {
+    if(widths.length<25 || (widths.length-7)%6) return null;
+    const unit=widths.reduce((a,b)=>a+b,0)/((widths.length-7)/6*11+13);
+    const n=widths.map(w=>Math.round(w/unit)), marks=[];
+    if(unit<1 || n.some(w=>w<1 || w>4) || n.slice(-7).join('')!=='2331112') return null;
+    for(let i=0;i<n.length-7;i+=6) marks.push(CODE128.indexOf(n.slice(i,i+6).join('')));
+    const check=marks.pop(), start=marks[0];
+    if(start<103 || marks.includes(-1) || marks.reduce((sum,v,i)=>sum+v*i,start)%103!==check) return null;
+    let set='ABC'[start-103], code='';
+    for(const v of marks.slice(1)) {
+      if(set==='C' && v<100) code+=String(v).padStart(2,'0');
+      else if(v===99) set='C';
+      else if(v===100 && set!=='B') set='B';
+      else if(v===101 && set!=='A') set='A';
+      else if(set!=='C' && v>=16 && v<=25) code+=v-16;
+      else return null;
+    }
+    return {code,bars:n.join('')};
+  }
+  // 画像の横線を何本も読み、3本以上が同じ結果になったものだけ使う。
+  function scanBarcode({data,width,height}) {
+    const votes=new Map();
+    for(let k=1;k<60;k++) {
+      const y=Math.floor(height*k/60), widths=[];
+      let dark=false, run=0;
+      for(let x=0;x<width;x++) {
+        const i=(y*width+x)*4, a=data[i+3]/255;
+        const ink=(data[i]*.3+data[i+1]*.59+data[i+2]*.11)*a+255*(1-a)<128;
+        if(ink===dark) run++;
+        else {if(dark || widths.length) widths.push(run);dark=ink;run=1;}
+      }
+      if(dark) widths.push(run);
+      const hit=decode128(widths);
+      if(!hit) continue;
+      const vote=votes.get(hit.code)||{...hit,count:0};
+      if(++vote.count>=3) return {code:vote.code,bars:vote.bars};
+      votes.set(hit.code,vote);
+    }
+    return null;
+  }
+  const splitCode = code => code.replace(/(.{4})(?=.)/g,'$1-');
+  const isSeven = l => l.kind==='seven';
+  const validLabel = l => isSeven(l) ? /^\d{10,40}$/.test(l.no) && (/^[1-4]{25,}$/.test(l.bars) || /^(?:https:|data:image\/)/.test(l.img)) : rawNo(l.no)===l.no;
+  const labelName = l => isSeven(l) ? 'セブン 受付 '+(l.receipt||'…'+l.no.slice(-6)) : disp(l.no);
+
   // ---- 貯めたラベル ----
   // 作業リストはタブごと・3時間。ラベルは店舗ごとにTampermonkeyの保存領域へ置き、タブを閉じても読み直しても残す。
   // label: {id, shipping, path, no, product, nick, at, printed(印刷した時刻。0は未印刷), rest(同じ注文に未登録の荷物が残る)}
+  // セブン‐イレブン: さらに {kind:'seven', receipt(受付番号), qty, bars(線の並び), img(線を読めないときの公式画像)}。no はバーコードの中の数字。
   const STASH='rakurakuLabelStashV1:', DAY=24*60*60*1000, KEEP_PRINTED=7*DAY, KEEP_WAITING=30*DAY;
   const nextPosition = (start,count) => (start-1+count)%40+1;
   function openStash(raw, now=Date.now()) {
     const s=raw && typeof raw==='object' ? raw : {};
-    const labels=(Array.isArray(s.labels)?s.labels:[]).filter(l=>l && l.id && rawNo(l.no)===l.no)
-      .map(l=>({id:l.id,shipping:l.shipping||'',path:l.path||'',no:l.no,product:String(l.product||''),nick:String(l.nick||''),
+    const labels=(Array.isArray(s.labels)?s.labels:[]).filter(l=>l && l.id && validLabel(l))
+      .map(l=>({...(isSeven(l)?{kind:'seven',receipt:l.receipt||'',qty:Number(l.qty)||0,bars:l.bars||'',img:l.img||''}:{}),id:l.id,shipping:l.shipping||'',path:l.path||'',no:l.no,product:String(l.product||''),nick:String(l.nick||''),
         at:Number(l.at)||now,printed:Number(l.printed)||0,rest:!!l.rest}))
       .filter(l=>l.printed ? now-l.printed<KEEP_PRINTED : now-l.at<KEEP_WAITING);
     const position=Number.isInteger(s.position) && s.position>=1 && s.position<=40 ? s.position : 1;
@@ -155,7 +210,74 @@
   }
   const textOf = el => el ? oneLine(el.innerText || '') : '';
   const all = (q, root=document) => [...root.querySelectorAll(q)];
-  const here = () => getRoute(location.href);
+  // 「セブン-イレブンで発送」を選んだあとに出る、メルカリShopsの「配送用バーコード」の見出し
+  function barcodeHead() {
+    const hits=document.evaluate("//body//*[not(*) and normalize-space(.)='配送用バーコード']",document,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);
+    for(let i=0;i<hits.snapshotLength;i++) if(visible(hits.snapshotItem(i))) return hits.snapshotItem(i);
+    return null;
+  }
+  function here() {
+    const route=getRoute(location.href);
+    if(route) return route;
+    // バーコードの画面は注文・配送手続きのURLの下に続きが付くことがある。その場合も同じ注文として扱う。
+    const deeper=location.pathname.match(/^(\/seller\/shops\/[^/]+\/orders\/[^/]+(?:\/shippings\/[^/]+)?)\/[A-Za-z0-9_/-]+$/);
+    return deeper && barcodeHead() ? getRoute(ORIGIN+deeper[1]) : null;
+  }
+  function loadImage(src,cors) {
+    return new Promise((ok,ng)=>{
+      const img=new Image();
+      if(cors) img.crossOrigin='anonymous';
+      img.onload=()=>ok(img);img.onerror=()=>ng(Error('画像を読み込めません'));img.src=src;
+    });
+  }
+  function pixels(source,width,height) {
+    const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});
+    ctx.fillStyle='#fff';ctx.fillRect(0,0,width,height);ctx.drawImage(source,0,0,width,height);
+    return ctx.getImageData(0,0,width,height);
+  }
+  // 見出しより後ろの画像から配送用バーコードを探す。{code,bars}、線を読めない画像なら {img}、まだ無ければ null。
+  async function readBarcode() {
+    const head=barcodeHead();
+    if(!head) return null;
+    let fallback=null;
+    const media=all('img,canvas,svg').filter(el=>visible(el) && head.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING && el.getBoundingClientRect().width>=120);
+    for(const el of media.slice(0,5)) {
+      try {
+        let hit=null;
+        if(el instanceof HTMLImageElement) {
+          if(!el.complete || !el.naturalWidth) continue;
+          const src=el.currentSrc || el.src;
+          try {hit=scanBarcode(pixels(el,el.naturalWidth,el.naturalHeight));}
+          catch { // 別サイトの画像は、許可付きで取り直せたときだけ中を読める
+            try {const again=await loadImage(src,true);hit=scanBarcode(pixels(again,again.naturalWidth,again.naturalHeight));}
+            catch {if(!fallback && /^https:/.test(src)) fallback={img:src};}
+          }
+        } else if(el instanceof HTMLCanvasElement) hit=scanBarcode(pixels(el,el.width,el.height));
+        else {
+          const box=el.getBoundingClientRect(), copy=el.cloneNode(true), w=Math.round(box.width*4), h=Math.round(box.height*4);
+          if(!copy.getAttribute('viewBox')) copy.setAttribute('viewBox','0 0 '+box.width+' '+box.height);
+          copy.setAttribute('xmlns','http://www.w3.org/2000/svg');copy.setAttribute('width',w);copy.setAttribute('height',h);
+          hit=scanBarcode(pixels(await loadImage('data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(copy))),w,h));
+        }
+        if(hit) return hit;
+      } catch {}
+    }
+    return fallback;
+  }
+  const receiptNo = () => (document.body.innerText.normalize('NFKC').match(/受付番号\s*:?\s*(\d{10})(?!\d)/)||[])[1] || '';
+  // 「発送待ちまとめ」が一覧から控えた注文（商品名・ニックネーム・個数）。一覧を読み込んでいないときの補助に読むだけ。
+  function noted(shop,id) {
+    for(const key of ['ms-shipping-summary-v1:'+shop,'ms-shipping-summary-v1']) {
+      try {
+        const o=JSON.parse(localStorage.getItem(key))?.orders?.[id];
+        if(!o) continue;
+        const names=(Array.isArray(o.products)?o.products:[]).map(shorten).filter(productText).join(' ／ ');
+        return {product:names.length<=192?names:'',nick:cleanNick(o.buyer||''),qty:names && Number.isInteger(o.qty)?o.qty:0};
+      } catch {}
+    }
+    return null;
+  }
   function tableSnapshot() {
     const route=here();
     if (!route || route.order) return null;
@@ -315,7 +437,7 @@
       if (/^(?:ゆうゆうメルカリ便|クールメルカリ便|メルカリBiz配送|ネコポス)(?:$|[（(:])/.test(n)) issues.push('集荷対象外の配送方法');
       if (/^選択した商品の配送手続きをする$/.test(n)) choose(1,el,'商品・数量を確認し、公式の「選択した商品の配送手続きをする」を押してください。');
       else if (/^配送手続き中の商品$/.test(n)) choose(2,el,'手続き中の商品を開き、依頼済みでないか確認してください。');
-      else if (/^(?:ヤマト運輸の)?集荷サービスを(?:利用して発送|依頼する)$/.test(n)) choose(3,el,'公式画面で「'+t+'」を選んでください。');
+      else if (/^(?:ヤマト運輸の)?集荷サービスを(?:利用して発送|依頼する)$/.test(n)) choose(3,el,'公式画面で「'+t+'」を選んでください。セブン‐イレブンで出すときは「セブン-イレブンで発送」を選び、バーコードの画面で貯めます。');
       else if (/^(?:集荷希望日|希望時間帯|集荷希望時間帯|商品サイズ|商品のサイズ)$/.test(n)) choose(4,el,'今回の荷物に合うサイズ・集荷希望日・時間帯を選んでください。ネコポスは対象外です。');
       else if (/^(?:ヤマト運輸[へに])?(?:集荷を依頼する|集荷依頼をする|集荷を申し込む|集荷依頼する)$/.test(n)) {
         choose(5,el,'サイズ・日時・内容を確認し、公式画面で集荷を申し込んでください。');
@@ -435,7 +557,7 @@
     if (window!==window.top || location.origin!==ORIGIN || document.getElementById('rakuraku-tab-40')) return;
     let session=null, store={}, busy=false, scanning=null, folded=true, info='', panel=null, pollTimer=0;
     let routeKey='', activeTabOK=tabReady(), manualNo='', draft=null, review='', printView=null;
-    let stash=openStash(null), stashShop='', touchedPath='', autoPath='', autoTries=0;
+    let stash=openStash(null), stashShop='', touchedPath='', autoPath='', autoTries=0, seven=false;
     const pick=new Map(); // 印刷するラベルの選択（既定は未印刷だけ）
     const host=document.createElement('div');
     host.id='rakuraku-tab-40'; host.style.cssText='position:fixed;z-index:2147483624;right:18px;bottom:86px;display:block;max-width:calc(100vw - 20px);';
@@ -462,6 +584,7 @@
     const pending = () => session?.rows.filter(r=>!r.done && !r.skip) || [];
     const latest = () => session && readState(here()?.shop,session);
     const waiting = () => stash.labels.filter(l=>!l.printed);
+    const editing = () => !review && (seven || !!act()); // 入力中の画面は、裏の更新で描き直さない
     const chosen = l => pick.has(l.no) ? pick.get(l.no) : !l.printed;
     function syncRows() {
       session?.rows.forEach(r=>{if(!r.done && allStashed(stash.labels,r.id)) {r.done=true;r.skip=false;}});
@@ -842,6 +965,80 @@
         button('注文を開く',()=>go(row),'sub',controls);
       });
     }
+    // セブン‐イレブンの「配送用バーコード」の画面。一覧を読み込んでいなくても貯められる。
+    function sevenForm(area) {
+      const p=here(), row=act(), known=row||noted(p.shop,p.order);
+      const again=stash.labels.some(l=>l.id===p.order);
+      const hint=node('div','配送用バーコードを読み取っています。','hint',area);
+      const line=node('div','受付番号　確認中','slip',area);
+      const edit=node('div','','fields',area);
+      const same=draft?.id===p.order && draft.path===p.path;
+      const official=detailFacts().product;
+      const guess=official.name || (productText(known?.product)?known.product:'');
+      const prod=field('商品',same?draft.product:again||official.ambiguous?'':guess,edit,{maxlength:'192',placeholder:'荷物を見分けられる商品名'});
+      const nick=field('ニックネーム（なくても可）',same?draft.nick:known?.nick||'',edit,{maxlength:'48',placeholder:'本名・氏名を入れない'});
+      const qty=field('個数',same?draft.qty:again||!known?.qty?'':String(known.qty),edit,{inputmode:'numeric',maxlength:'3',placeholder:'空ならラベルに出しません'});
+      const more=check('この注文には別の荷物もある',area);
+      more.parentElement.hidden=!row || (row.qty===1 && !row.multi);
+      let live=null, receipt='', reading=false;
+      const next=row && pending().some(r=>r!==row);
+      const add=button(next?'貯めて次へ':'ラベルを貯める',async()=>{
+        const now=here(), fresh=await readBarcode(), no=receiptNo();
+        if(!now || now.path!==p.path || !seven || !fresh || !live || fresh.code!==live.code || fresh.img!==live.img || no!==receipt || problem()) {
+          await refresh();throw Error('画面が変わりました。表示を確認して、もう一度押してください。');
+        }
+        const product=oneLine(prod.value), nickname=oneLine(nick.value), count=Number(oneLine(qty.value).normalize('NFKC'))||0;
+        const label={kind:'seven',id:p.order,shipping:p.shipping,path:p.path,no:live.code||receipt,receipt,qty:count,bars:live.bars||'',img:live.img||'',
+          product,nick:nickname,at:Date.now(),printed:0,rest:more.checked};
+        if(!fitsFace(label)) throw Error('商品名が長く、枠に入りません。区別できる短い表記に直してください。');
+        await mutate(s=>{
+          const history=s.labels.filter(l=>l.id===p.order);
+          if(s.labels.some(l=>l.no===label.no)) throw Error('このバーコードはすでに貯めてあります。');
+          if(history.length && !history.some(l=>l.rest)) throw Error('この注文のラベルはすでに貯めてあります。バーコードを作り直した場合は、「貯めたラベル」で前のラベルを外してください。');
+          history.forEach(l=>{l.rest=false;});
+          s.labels.push(label);
+        });
+        draft=null;info='';
+        if(row) {row.done=!more.checked;row.skip=false;await save();}
+        if(row && row.done && next) {await advance(row.id);return;}
+        info='貯めました。未印刷は'+waiting().length+'枚です。';render();
+      },'primary',area);
+      function problem() {
+        if(!live) return 'バーコードがまだ表示されていないか、読み取れません。画面の表示を待ってください。';
+        if(!receipt) return '受付番号を確認できません。公式画面を確認してください。';
+        if(live.code && !live.code.includes(receipt)) return 'バーコードと受付番号が一致しません。ページを再読み込みしてください。';
+        if(!productText(prod.value)) return '商品名を入れてください。貯めて印刷したときに、どの荷物のラベルか分からなくなります。';
+        if(oneLine(nick.value) && !mayPrint(nick.value)) return 'ニックネームを確認してください。本名・連絡先は入れないでください。';
+        if(oneLine(qty.value) && !/^[1-9]\d{0,2}$/.test(oneLine(qty.value).normalize('NFKC'))) return '個数は数字で入れてください。';
+        return '';
+      }
+      function show() {
+        const wrong=problem();
+        hint.textContent=wrong || (live.code?'バーコードを読み取り、受付番号と一致しました。商品が合っていれば貯められます。':'バーコードの線を読み取れないため、公式の画像のまま印刷します。印刷後、読み取れる大きさか確かめてください。');
+        hint.classList.toggle('warn',!!wrong || !live?.code);
+        line.textContent='受付番号　'+(receipt||'確認中');line.classList.toggle('ready',!wrong);
+        add.disabled=!!wrong;
+      }
+      async function refresh() {
+        if(reading) return;
+        reading=true;
+        try {live=await readBarcode();receipt=receiptNo();} finally {reading=false;}
+        if(!line.isConnected) return;
+        // 別のタブで貯めた直後など。受付番号まで一致したときだけ「貯めてあります」に切り替える
+        if(receipt && live?.code?.includes(receipt) && stash.labels.some(l=>l.no===live.code)) render();
+        else show();
+      }
+      for(const x of [prod,nick,qty]) x.addEventListener('input',()=>{draft={id:p.order,path:p.path,product:prod.value,nick:nick.value,qty:qty.value};show();});
+      show();refresh();pollTimer=setInterval(()=>{if(!document.hidden && !busy) refresh();},900);
+    }
+    function sevenPage() {
+      const p=here(), row=act(), saved=stash.labels.find(l=>isSeven(l) && l.id===p.order && l.no.includes(receiptNo()||'?'));
+      node('b','セブン‐イレブンの配送用バーコード　注文 …'+p.order.slice(-7),'title');
+      if(!saved) {sevenForm(panel);return;}
+      node('div','このバーコードは貯めてあります（'+(saved.printed?'印刷済み':'未印刷')+'）。'+(row?'':'続けて貯めるときは、次の注文のバーコードの画面を開いてください。'),'hint');
+      button('貯めたラベルを見る・印刷（未印刷 '+waiting().length+'枚）',()=>{review='labels';info='';render();},waiting().length?'primary':'sub');
+      if(row && pending().length) button('未確認の先頭へ',()=>go(pending()[0]),'sub');
+    }
     function openLabel(l) {
       const p=getRoute(l.path);
       if(!p || p.shop!==here()?.shop || p.order!==l.id) throw Error('注文を開けません。注文一覧から開いてください。');
@@ -854,7 +1051,7 @@
       if(ok) pick.clear();
       revokePreview();
       info=ok?count+'枚を印刷済みにしました。次は'+stash.position+'番目の面から印刷します。':'';
-      if(!scanning && !(act() && !review)) render();
+      if(!scanning && !editing()) render();
     }
     function labelList() {
       if(stash.last) {
@@ -864,7 +1061,7 @@
         button('印刷できた',()=>finishPrint(true),'primary yes',answers);
         button('印刷していない',()=>finishPrint(false),'sub',answers);
       }
-      if(!stash.labels.length) {node('div','貯めたラベルはまだありません。公式画面で集荷を依頼し、送り状番号が出たら「貯めて次へ」を押してください。','hint');return;}
+      if(!stash.labels.length) {node('div','貯めたラベルはまだありません。公式画面で集荷を依頼して送り状番号が出たとき、またはセブン‐イレブンの配送用バーコードが出たときに貯められます。','hint');return;}
       const group=node('div','','fields');
       const pos=field('印刷を始める面（1〜40）',stash.position,group,{type:'number',min:'1',max:'40',step:'1'});
       const hint=node('div','','fine');
@@ -873,7 +1070,7 @@
         const start=Number(pos.value);grid(0,start);
         const labels=sel();
         if(!labels.length) throw Error('印刷するラベルを選んでください。');
-        if(!labels.every(l=>rawNo(l.no) && productText(l.product) && mayPrint(l.nick)) || unique(labels.map(a=>a.no)).length!==labels.length) throw Error('番号または内容を再確認してください。');
+        if(!labels.every(l=>validLabel(l) && productText(l.product) && (mayPrint(l.nick) || isSeven(l) && !l.nick)) || unique(labels.map(a=>a.no)).length!==labels.length) throw Error('番号または内容を再確認してください。');
         revokePreview();
         printView=previewWindow(labels,start,()=>finishPrint(true)); // 別窓を許可してもらうため、保存より先に開く
         await mutate(s=>{s.position=start;s.last={nos:labels.map(l=>l.no),start};});render();
@@ -898,14 +1095,14 @@
       [...waiting(),...stash.labels.filter(l=>l.printed)].forEach(l=>{
         const wrap=node('div','','order',cards);
         const top=node('div','','between',wrap);
-        const box=check(disp(l.no),top);box.checked=chosen(l);boxes.push([l,box]);
+        const box=check(labelName(l),top);box.checked=chosen(l);boxes.push([l,box]);
         box.addEventListener('change',()=>{pick.set(l.no,box.checked);counts();});
         node('span',l.printed?'印刷済':'未印刷',l.printed?'badge done':'badge',top);
-        node('div',l.product,'product',wrap);node('div',l.nick+'　／ 注文 …'+l.id.slice(-7),'fine',wrap);
+        node('div',l.product,'product',wrap);node('div',[l.qty?'×'+l.qty:'',l.nick,'注文 …'+l.id.slice(-7)].filter(Boolean).join('　／ '),'fine',wrap);
         const buttons=node('div','','actions',wrap);
         if(getRoute(l.path)) button('公式で確認',()=>openLabel(l),'sub',buttons);
         button('ラベルを外す',async()=>{
-          if(!confirm('このラベルを消します。公式の集荷依頼はキャンセルされません。')) return;
+          if(!confirm('このラベルを消します。公式の配送手続きはキャンセルされません。')) return;
           revokePreview();await mutate(s=>{s.labels=s.labels.filter(a=>a.no!==l.no);s.last=null;});pick.delete(l.no);
           const row=get(l.id);
           if(row) {row.done=false;row.skip=true;row.mode='check';await save();}
@@ -923,7 +1120,7 @@
       clearInterval(pollTimer);pollTimer=0;
       frame.replaceChildren();panel=frame;
       const p=here();
-      if(!p || (p.order && !session && !stash.labels.length)) return;
+      if(!p || (p.order && !session && !seven && !stash.labels.length)) return;
       if(folded && !scanning) {
         const op=button('らくらく集荷・40面'+(waiting().length?'　未印刷'+waiting().length+'枚':''),()=>{folded=false;render();},'fab');
         op.setAttribute('aria-label','らくらく集荷・40面を開く');return;
@@ -939,15 +1136,16 @@
         node('div','一覧を確認中。読み込みが終わるまでタブや絞り込みを変えないでください。','progress');
         button('読込を中止',()=>{if(scanning) scanning.stop=true;},'stop');return;
       }
-      if(!session && (p.order || review==='labels')) {
-        if(p.order) node('div','この注文のラベルを貯めるには、先に注文一覧で「全ページを読み込む」を押してください。','hint');
+      if(!session && seven && !review) sevenPage();
+      else if(!session && (p.order || review==='labels')) {
+        if(p.order && !seven) node('div','集荷のラベルを貯めるには、先に注文一覧で「全ページを読み込む」を押してください。セブン‐イレブンは、配送用バーコードの画面でそのまま貯められます。','hint');
         labelList();
-        if(!p.order) button('← 戻る',()=>{review='';info='';render();},'sub');
+        if(!p.order || seven) button('← 戻る',()=>{review='';info='';render();},'sub');
       } else if(!session) {
         if(stash.labels.length) button('貯めたラベルを見る・印刷（未印刷 '+waiting().length+'枚）',()=>{review='labels';info='';render();},waiting().length?'primary':'sub');
-        node('h3','集荷する注文をまとめる');
+        node('h3','発送する注文をまとめる');
         node('div','「基本情報」で発送待ちを表示し、不要な絞り込みを外してください。表示中の条件で、先頭から最後まで順に確認します。','hint');
-        node('div','① らくらく便の候補を抽出\n② 1件ずつ公式画面で集荷を依頼\n③ 送り状番号が出たら「貯めて次へ」\n④ 貯まったらまとめて印刷','guide');
+        node('div','① らくらく便の候補を抽出\n② 1件ずつ公式画面で手続き（集荷／セブン‐イレブン）\n③ 送り状番号やバーコードが出たら「貯めて次へ」\n④ 貯まったらまとめて印刷','guide');
         button('全ページを読み込む',()=>readPages(true),'primary');
         button('このページのみ',()=>readPages(false),'sub');
         node('div','ページ送りを確認できない場合は「このページのみ」。','fine');
@@ -955,10 +1153,11 @@
         stats();
         const current=act();
         const tabs=node('div','','tabs');
-        if(current) button('今の注文',()=>{review='';info='';render();},!review?'selected':'',tabs);
-        button('候補一覧',()=>{review='list';info='';render();},review==='list'||(!current&&!review)?'selected':'',tabs);
+        if(current || seven) button('今の注文',()=>{review='';info='';render();},!review?'selected':'',tabs);
+        button('候補一覧',()=>{review='list';info='';render();},review==='list'||(!current&&!seven&&!review)?'selected':'',tabs);
         button('貯めたラベル',()=>{review='labels';info='';render();},review==='labels'?'selected':'',tabs);
         if(review==='labels') labelList();
+        else if(seven && !review) sevenPage();
         else if(current && !review) {
           const index=session.rows.indexOf(current);
           node('b',(index+1)+' / '+session.rows.length+'　注文 …'+current.id.slice(-7)+'　'+statusOf(current),'title');
@@ -993,7 +1192,7 @@
       node('div','申込確定・発送通知は操作しません。引き渡し前に発送通知をしないでください。ラベルはこのブラウザの中だけに保存します（印刷済みは7日、未印刷は30日で自動で消えます）。','fine');
     }
     async function track() {
-      const p=here(), key=p ? p.shop+'/'+p.order+'/'+p.shipping : '-';
+      const p=here(), onBarcode=!!p?.order && !!barcodeHead(), key=p ? p.shop+'/'+p.order+'/'+p.shipping+(onBarcode?'/seven':'') : '-';
       if(routeKey===key) {
         if(session && !latest() && !busy) {
           session=null;info='作業期限が切れました。一覧から読み直してください。貯めたラベルは残っています。';manualNo='';draft=null;
@@ -1002,14 +1201,14 @@
         return;
       }
       if(scanning) scanning.stop=true;
-      routeKey=key;manualNo='';info='';review='';autoTries=0;autoPath='';touchedPath='';
+      routeKey=key;seven=onBarcode;manualNo='';info='';review='';autoTries=0;autoPath='';touchedPath='';
       const previous=session;
       session=p ? readState(p.shop,store[KEY]) : null;
       if(!session || previous?.shop!==session?.shop || draft?.id!==p?.order || draft?.path!==p?.path) draft=null;
       if(stashShop!==(p?.shop||'')) {stash=openStash(null);stashShop='';pick.clear();revokePreview();}
       try {await loadStash();await adoptOldLabels();} catch {info='貯めたラベルを読み込めませんでした。ページを開き直してください。';}
       if(routeKey!==key) return;
-      folded=!session || (!!p?.order && !act());
+      folded=!seven && (!session || (!!p?.order && !act()));
       if(session && act() && session.focus && p.order!==session.focus) info='表示中の注文に合わせています。番号を照合してください。';
       render();
     }
@@ -1020,7 +1219,7 @@
       if(scanning || busy || !activeTabOK) return;
       const before=JSON.stringify(stash);
       try {await loadStash();} catch {return;}
-      if(before!==JSON.stringify(stash) && !(act() && !review)) render();
+      if(before!==JSON.stringify(stash) && !editing()) render();
     });
     // 元の画面が移ると別窓のボタンは動かなくなるので、次の操作を書いておく。
     addEventListener('pagehide',()=>{try {if(printView && !printView.closed) printView.document.getElementById('bar').textContent='印刷は Ctrl+P で。印刷後、メルカリShopsのパネルの「貯めたラベル」で「印刷できた」を押してください。';} catch {}});
@@ -1051,6 +1250,10 @@
     '.face{position:absolute;width:52.5mm;height:29.7mm;display:grid;grid-template-rows:5.5mm 8.7mm 5.9mm;align-content:center;justify-content:center;align-items:center;justify-items:center;row-gap:.45mm;outline:1px dashed #dde4e8;outline-offset:-1px;padding:0 4.4mm;text-align:center}',
     '.way{font-family:Consolas,"Liberation Mono",monospace;font-size:13.6pt;font-weight:700;white-space:nowrap;letter-spacing:-.25pt;line-height:1.1}',
     '.name,.who{width:43.5mm;overflow-wrap:anywhere;word-break:break-all;line-height:1.16;white-space:normal}.name{font-weight:700;font-size:10pt;line-break:strict;word-break:normal;text-wrap:balance}.name span{display:inline-block;white-space:nowrap}.who{font-size:9pt;text-wrap:balance}',
+    // セブン‐イレブン: 高さ22mmの中で、文字に使わない分をすべてバーコードに充てる。左右4.4mmは印字できない端と読み取りに要る余白。
+    '.seven{display:flex;flex-direction:column;justify-content:center;align-items:center;padding:0 4.4mm}.seven .in{display:flex;flex-direction:column;align-items:center;gap:.3mm;width:43.7mm;height:22mm}',
+    '.seven .bars{display:block;flex:1 1 0;min-height:0;width:43.7mm}.seven img.bars{object-fit:contain}.code{font:700 6.7pt/1.15 Consolas,"Liberation Mono",monospace;letter-spacing:-.1pt;white-space:nowrap}',
+    '.item{width:43.7mm;font-weight:700;font-size:8pt;line-height:1.15;overflow-wrap:anywhere;line-break:strict;text-wrap:balance}.item span{display:inline-block;white-space:nowrap}.meta{display:flex;justify-content:center;gap:1.6mm;width:43.7mm;font-size:6pt;line-height:1.2;white-space:nowrap}.meta .n{overflow:hidden;text-overflow:ellipsis}.meta .many{font-weight:700;font-size:7.5pt;line-height:1}',
     '@media print{html,body{width:210mm;background:white}.bar{display:none}.sheet{margin:0;box-shadow:none}.face{outline:none}}'
   ].join('\n');
   function setTextFit(el, from, to, maxH) {
@@ -1060,33 +1263,59 @@
     }
     return false;
   }
+  // 商品名とサイズの語を優先して折り返す。単独の「ズ」や「ル」だけを次行にしない。
+  function keepWords(doc,el,text) {
+    const tokens=text.split(/\s+/);
+    if(tokens.length<2) return;
+    el.replaceChildren();
+    tokens.forEach((word,i)=>{
+      if(i) el.append(' ');
+      if([...word].length>12) {el.append(word);return;}
+      const part=doc.createElement('span');part.textContent=word;el.append(part);
+    });
+  }
+  function createSevenFace(doc,wrap,item) {
+    const el=doc.createElement('div');el.className='face seven';wrap.append(el);
+    const box=doc.createElement('div');box.className='in';el.append(box);
+    function part(tag,cl,t,root=box) {const x=doc.createElement(tag);x.className=cl;if(t) x.textContent=t;root.append(x);return x;}
+    if(item.bars) {
+      const NS='http://www.w3.org/2000/svg', svg=doc.createElementNS(NS,'svg'), path=doc.createElementNS(NS,'path');
+      let x=0, d='';
+      [...item.bars].forEach((w,i)=>{if(i%2===0) d+='M'+x+' 0h'+w+'v1h-'+w+'z';x+=Number(w);});
+      svg.setAttribute('class','bars');svg.setAttribute('viewBox','0 0 '+x+' 1');svg.setAttribute('preserveAspectRatio','none');
+      path.setAttribute('d',d);svg.append(path);box.append(svg);
+      part('div','code',splitCode(item.no));
+    } else part('img','bars').src=item.img;
+    const name=part('div','item',item.product), meta=part('div','meta');
+    if(item.qty) part('span',item.qty>1?'many':'','×'+item.qty,meta);
+    if(item.nick) part('span','n',item.nick,meta);
+    if(item.receipt) part('span','','受付 '+item.receipt,meta);
+    // 1行に収まる大きさを優先し、だめなら2行。それでも入らなければ短くしてもらう。
+    let ok=setTextFit(name,8,6.5,3.4);
+    if(!ok) {keepWords(doc,name,item.product);ok=setTextFit(name,7,6,5.8);}
+    if(!ok) {name.textContent=item.product;ok=setTextFit(name,7,6,5.8);}
+    return {el,ok};
+  }
   function createFace(doc,wrap,item) {
+    if(isSeven(item)) return createSevenFace(doc,wrap,item);
     const el=doc.createElement('div');el.className='face';wrap.append(el);
     function part(cl,t) {const x=doc.createElement('div');x.className=cl;x.textContent=t;el.append(x);return x;}
     const way=part('way',disp(item.no)), name=part('name',item.product), who=part('who',item.nick);
-    // 商品名とサイズの語を優先して折り返す。単独の「ズ」や「ル」だけを次行にしない。
-    const tokens=item.product.split(/\s+/);
-    if(tokens.length>1) {
-      name.replaceChildren();
-      tokens.forEach((word,i)=>{
-        if(i) name.append(' ');
-        if([...word].length>12) {name.append(word);return;}
-        const part=doc.createElement('span');part.textContent=word;name.append(part);
-      });
-    }
+    keepWords(doc,name,item.product);
     let nameFits=setTextFit(name,10,7.5,8.7);
     if (!nameFits) {name.textContent=item.product;nameFits=setTextFit(name,10,7.5,8.7);}
     const ok=nameFits && setTextFit(who,9,7,5.9) &&
       way.getBoundingClientRect().width<44*96/25.4 && el.scrollHeight<=el.clientHeight+1;
     return {el,ok};
   }
-  function fitsText(product, nick) {
+  const fitsText = (product,nick) => fitsFace({product,nick,no:'000012345678'});
+  function fitsFace(item) {
     const host=document.createElement('div');
     host.style.cssText='visibility:hidden;position:fixed;left:-5000px;top:0;pointer-events:none;';
     const shadow=host.attachShadow({mode:'closed'}), style=document.createElement('style');
     style.textContent=LABEL_CSS.replace(/@page\{[^}]+\}/g,'')+'\n.face{font-family:"Yu Gothic UI",Meiryo,"Noto Sans CJK JP",sans-serif;}';
     shadow.append(style);document.body.append(host);
-    try{return createFace(document,shadow,{product,nick,no:'000012345678'}).ok;}
+    try{return createFace(document,shadow,item).ok;}
     finally{host.remove();}
   }
   function previewWindow(labels,start,onPrinted) {
@@ -1098,7 +1327,7 @@
     const bar=doc.createElement('div');bar.className='bar';bar.id='bar';
     const count=grid(labels.length-1,start).page+1;
     const text=doc.createElement('span');bar.append(text);
-    text.textContent='照合用 '+labels.length+'枚 ／ '+count+'ページ　 A4 縦・倍率100%・余白なし・ヘッダーとフッターなし';
+    text.textContent=labels.length+'枚 ／ '+count+'ページ　 A4 縦・倍率100%・余白なし・ヘッダーとフッターなし';
     const print=doc.createElement('button');print.textContent='印刷する';bar.append(print);doc.body.append(bar);
     const done=doc.createElement('button');done.textContent='印刷できた（'+labels.length+'枚を印刷済みにする）';done.hidden=true;bar.append(done);
     const sheets=[];
@@ -1118,6 +1347,6 @@
     return win;
   }
   // Node.jsの単体試験から純粋な処理だけを使う（ブラウザでは無効）
-  if (typeof module!=='undefined' && module.exports) {module.exports={openStash,settlePrint,nextPosition,allStashed,duplicate,grid,STASH_DAYS:{printed:KEEP_PRINTED/DAY,waiting:KEEP_WAITING/DAY}};return;}
+  if (typeof module!=='undefined' && module.exports) {module.exports={CODE128,decode128,scanBarcode,openStash,settlePrint,nextPosition,allStashed,duplicate,grid,STASH_DAYS:{printed:KEEP_PRINTED/DAY,waiting:KEEP_WAITING/DAY}};return;}
   boot().catch(()=>{console.warn('らくらく集荷：初期化できません。注文一覧から開き直してください。');});
 })();

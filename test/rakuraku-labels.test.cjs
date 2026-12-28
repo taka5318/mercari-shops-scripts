@@ -50,3 +50,35 @@ test('番号と配送手続きの二重登録を断り、分割の途中は未�
   assert.equal(core.allStashed([label(1)], 'order_T1'), true);
   assert.equal(core.allStashed([], 'order_T1'), false);
 });
+
+const { encode, sevenCode, receipt } = require('./rakuraku-e2e.cjs');
+const widths = (bars, px = 2) => [...bars].map(w => w * px);
+
+test('セブン: Code 128 を読み、検査数字が違うもの・途中で切れたものは読まない', () => {
+  const bars = encode(sevenCode(3)); // Code C のあと、最後の1桁だけ Code A
+  assert.deepEqual(core.decode128(widths(bars)), { code: sevenCode(3), bars });
+  assert.equal(core.decode128(widths(bars, 3.4)).code, sevenCode(3));
+  const swapped = bars.slice(0, 6) + bars.slice(12, 18) + bars.slice(6, 12) + bars.slice(18);
+  assert.equal(core.decode128(widths(swapped)), null);
+  assert.equal(core.decode128(widths(bars.slice(0, -6))), null);
+  assert.equal(core.decode128([2, 1, 2]), null);
+});
+
+test('セブン: 画像のうち線がそろった部分だけを使う（下に番号が焼き込まれていてもよい）', () => {
+  const bars = encode(sevenCode(1)), width = 460, height = 240, data = new Uint8ClampedArray(width * height * 4).fill(255);
+  const ink = (x, y) => { data.fill(0, (y * width + x) * 4, (y * width + x) * 4 + 3); };
+  for (let y = 0; y < 150; y++) { let x = 30; [...bars].forEach((w, i) => { for (let k = 0; k < w * 2; k++, x++) if (i % 2 === 0) ink(x, y); }); }
+  for (let y = 180; y < 200; y++) for (let x = 100; x < 300; x += 7) ink(x, y);
+  assert.deepEqual(core.scanBarcode({ data, width, height }), { code: sevenCode(1), bars });
+  assert.equal(core.scanBarcode({ data: data.map((v, i) => i % 4 === 3 ? 255 : 255), width, height }), null);
+});
+
+test('セブン: 保存したラベルは、線か公式画像があるものだけ残す', () => {
+  const seven = extra => label(1, { kind: 'seven', no: sevenCode(1), receipt: receipt(1), qty: 1, bars: encode(sevenCode(1)), img: '', ...extra });
+  const keep = l => core.openStash({ labels: [l] }, NOW).labels;
+  assert.deepEqual(keep(seven()), [seven()]);
+  assert.equal(keep(seven({ bars: '' })).length, 0);
+  assert.equal(keep(seven({ bars: '', img: 'https://img.example.com/a.png' })).length, 1);
+  assert.equal(keep(seven({ bars: '', img: 'javascript:alert(1)' })).length, 0);
+  assert.equal('kind' in keep(label(2))[0], false);
+});
