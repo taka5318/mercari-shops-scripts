@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         メルカリShops｜クリックポストまとめ申込CSV作成 v1.1.0
+// @name         メルカリShops｜クリックポストまとめ申込CSV作成
 // @namespace    fc-buppan/clickpost-csv
-// @version      1.1.0
+// @version      1.1.1
 // @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @downloadURL  https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）をダウンロードします。お試しで右端（9・10列目）に商品名・数量を足せます。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
@@ -14,12 +14,10 @@
 (function () {
 'use strict';
 
-var VERSION = '1.1.0';
+var VERSION = '1.1.1';
 var PANEL_ID = 'fc-clickpost-csv-panel';
 var MAX_PER_FILE = 40;
 var CSV_HEADER = ['お届け先郵便番号', 'お届け先氏名', 'お届け先敬称', 'お届け先住所1行目', 'お届け先住所2行目', 'お届け先住所3行目', 'お届け先住所4行目', '内容品'];
-// お試し: 印刷したラベルとの照合用に右端へ足す列。クリックポストが受け付けるかは未確認なので初期値はオフ。
-var EXTRA_HEADER = ['商品名', '数量'];
 
 /* ================= 純粋ロジック（単体テスト対象） ================= */
 
@@ -108,20 +106,21 @@ function csvEscape(v) {
 }
 
 // orders（検証済み行の配列）から CSV テキスト（ヘッダー付き・CRLF）を作る
-function buildCsvText(rows, withExtra) {
+function buildCsvText(rows) {
   if (!rows.length) throw new Error('対象が0件です。');
   if (rows.length > MAX_PER_FILE) throw new Error('1ファイル上限は40件です（' + rows.length + '件）。分割してください。');
-  var lines = [(withExtra ? CSV_HEADER.concat(EXTRA_HEADER) : CSV_HEADER).join(',')];
+  var lines = [CSV_HEADER.join(',')];
   rows.forEach(function (r) { lines.push(r.map(csvEscape).join(',')); });
   return lines.join('\r\n') + '\r\n';
 }
 
-// 40件ごとに分割して [{text, count}] を返す。withExtra なら右端に商品名・数量を足す
+// 40件ごとに分割して [{text, count}] を返す。withExtra ならデータ行の右端（9・10列目）に商品名・数量を足す。
+// 見出しにも足すと「ヘッダー情報は変更しないでください。」で拒否される（2026-12-28 実機）ので、見出しは8列のまま。
 function buildCsvFiles(orders, withExtra) {
   var files = [];
   for (var i = 0; i < orders.length; i += MAX_PER_FILE) {
     var chunk = orders.slice(i, i + MAX_PER_FILE);
-    files.push({ text: buildCsvText(chunk.map(function (o) { return withExtra ? toCsvRow(o).concat(extraCells(o)) : toCsvRow(o); }), withExtra), count: chunk.length });
+    files.push({ text: buildCsvText(chunk.map(function (o) { return withExtra ? toCsvRow(o).concat(extraCells(o)) : toCsvRow(o); })), count: chunk.length });
   }
   return files;
 }
@@ -174,7 +173,7 @@ function prefCity(address) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, EXTRA_HEADER, extraCells, lineItemsFromNode, totalQuantity, prefCity };
+  module.exports = { VERSION, CSV_HEADER, MAX_PER_FILE, sjisLength, encodeShiftJis, splitAddressLines, toCsvRow, buildCsvText, buildCsvFiles, extraCells, lineItemsFromNode, totalQuantity, prefCity };
   return;
 }
 
@@ -465,7 +464,7 @@ function onCreateCsv() {
     var stamp = now.getFullYear() + ('0' + (now.getMonth() + 1)).slice(-2) + ('0' + now.getDate()).slice(-2)
       + '-' + ('0' + now.getHours()).slice(-2) + ('0' + now.getMinutes()).slice(-2);
     files.forEach(function (f, i) {
-      var name = 'clickpost-matome-' + (withExtra ? 'test10col-' : '') + stamp + (files.length > 1 ? '-' + (i + 1) + 'of' + files.length : '') + '.csv';
+      var name = 'clickpost-matome-' + (withExtra ? 'test-data10col-' : '') + stamp + (files.length > 1 ? '-' + (i + 1) + 'of' + files.length : '') + '.csv';
       downloadBytes(encodeShiftJis(f.text), name);
     });
     var unknown = ok.filter(function (o) { return !o.products.length || !o.quantity; });
@@ -474,7 +473,7 @@ function onCreateCsv() {
       return (i + 1) + '. ' + o.buyer + ' → ' + o.name + ' ／ ' + prefCity(o.address) + ' ／ ' + o.id;
     }).join('\n');
     setStatus('CSVを作成しました: ' + ok.length + '件（' + files.length + 'ファイル、Shift-JIS）。'
-      + (withExtra ? '\n【お試し】右端に商品名・数量を足しました。まず1件だけアップロードし、支払い前の確認画面で宛先と内容品を確かめてください。エラーになったらチェックを外して作り直してください。' : '')
+      + (withExtra ? '\n【お試し】見出しは変えず、右端に商品名・数量を足しました。まず1件だけアップロードし、支払い前の確認画面で宛先と内容品を確かめてください。エラーになったらチェックを外して作り直してください。' : '')
       + (withExtra && unknown.length ? '\n⚠ 商品名か数量を読み取れなかった注文が ' + unknown.length + '件あります。注文画面で確認してください。' : '')
       + '\nクリックポスト「まとめ申込」でアップロードしてください: https://clickpost.jp/labels/multiple_upload'
       + (errors.length ? '\n除外 ' + errors.length + '件:\n' + errors.join('\n') : '')

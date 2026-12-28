@@ -13,13 +13,13 @@ test('申込用CSVは公式の8列のまま（商品名・数量を混ぜない�
   assert.equal(lines[1], '1000001,試験 太郎1,様,東京都千代田区千代田1-1,,,,玩具');
 });
 
-test('お試し: 右端に2列足しても元の8列は変わらない', () => {
+test('お試し: データ行の右端に2列足しても、見出しと元の8列は変わらない', () => {
   const orders = Array.from({ length: 41 }, (_, i) => order(i + 1));
   const plain = core.buildCsvFiles(orders), extra = core.buildCsvFiles(orders, true);
   assert.deepEqual(extra.map(f => f.count), [40, 1]);
   extra.forEach((f, i) => {
     const base = plain[i].text.trimEnd().split('\r\n');
-    assert.deepEqual(f.text.trimEnd().split('\r\n'), base.map((l, n) => l + (n ? ',試験商品 ×2,2' : ',商品名,数量')));
+    assert.deepEqual(f.text.trimEnd().split('\r\n'), base.map((l, n) => l + (n ? ',試験商品 ×2,2' : '')));
   });
 });
 
