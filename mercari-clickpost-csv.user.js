@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         メルカリShops｜クリックポストまとめ申込CSV作成
 // @namespace    fc-buppan/clickpost-csv
-// @version      1.3.0
+// @version      1.4.0
 // @updateURL    https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
 // @downloadURL  https://raw.githubusercontent.com/taka5318/mercari-shops-scripts/main/mercari-clickpost-csv.user.js
-// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）と、同じ並び順の確認用Excel（商品名・数量つき）をダウンロードします。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
+// @description  注文一覧から配送方法未定の注文を選んで、クリックポスト「まとめ申込」用CSV（Shift-JIS・上限40件）と、同じ並び順の確認用Excel（住所・商品名・数量つき）をダウンロードします。ブラウザ内だけで動き、注文データを外部に送りません。申込・支払い・発送通知は操作しません。
 // @author       Muse
 // @match        https://mercari-shops.com/seller/shops/*/orders*
 // @grant        none
@@ -14,13 +14,13 @@
 (function () {
 'use strict';
 
-var VERSION = '1.3.0';
+var VERSION = '1.4.0';
 var PANEL_ID = 'fc-clickpost-csv-panel';
 var MAX_PER_FILE = 40;
 var CSV_HEADER = ['お届け先郵便番号', 'お届け先氏名', 'お届け先敬称', 'お届け先住所1行目', 'お届け先住所2行目', 'お届け先住所3行目', 'お届け先住所4行目', '内容品'];
 // ラベルとの照合用。申込用に列を足すとクリックポストに拒否される（2026-12-28 実機:
 // 見出しを足すと「ヘッダー情報は変更しないでください。」、データ行だけでも「列の数が不正です。」）ので別ファイルにする。
-var CHECK_HEADER = ['No', '受取人', 'ニックネーム', '商品名', '数量', '注文番号'];
+var CHECK_HEADER = ['No', '受取人', '郵便番号', '住所', 'ニックネーム', '商品名', '数量', '注文番号'];
 
 /* ================= 純粋ロジック（単体テスト対象） ================= */
 
@@ -159,7 +159,8 @@ function buildCheckTables(orders) {
   var files = [];
   for (var i = 0; i < orders.length; i += MAX_PER_FILE) {
     var rows = orders.slice(i, i + MAX_PER_FILE).map(function (o, n) {
-      return [n + 1, o.name, o.buyer, (o.products || []).join(' / ') || '(商品名未取得)', o.quantity || '不明', o.id]
+      var zip = normalizeDigits(o.postal).replace(/\D/g, '').replace(/^(\d{3})(\d{4})$/, '$1-$2');
+      return [n + 1, o.name, zip, o.address, o.buyer, (o.products || []).join(' / ') || '(商品名未取得)', o.quantity || '不明', o.id]
         .map(function (v) { return typeof v === 'number' ? v : String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); });
     });
     files.push({ rows: [CHECK_HEADER].concat(rows), count: rows.length });
@@ -556,7 +557,7 @@ function onCreateCsv() {
       return (i + 1) + '. ' + o.buyer + ' → ' + o.name + ' ／ ' + prefCity(o.address) + ' ／ ' + o.id;
     }).join('\n');
     setStatus('CSVを作成しました: ' + ok.length + '件（申込用 ' + files.length + 'ファイル＋確認用 ' + checkFiles.length + 'ファイル）。'
-      + '\nアップロードするのは「clickpost-matome-」で始まるファイルだけです。「check-」は商品名・数量の確認用Excelです。'
+      + '\nアップロードするのは「clickpost-matome-」で始まるファイルだけです。「check-」は住所・商品名・数量の確認用Excelです。'
       + (unknown.length ? '\n⚠ 商品名か数量を読み取れなかった注文が ' + unknown.length + '件あります。注文画面で確認してください。' : '')
       + '\nクリックポスト「まとめ申込」でアップロードしてください: https://clickpost.jp/labels/multiple_upload'
       + (errors.length ? '\n除外 ' + errors.length + '件:\n' + errors.join('\n') : '')

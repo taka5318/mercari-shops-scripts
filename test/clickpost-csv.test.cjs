@@ -20,8 +20,9 @@ test('確認用の表は申込用と同じ順番・同じ40件区切り', () => 
   const uploadNames = upload.map(f => f.text.trimEnd().split('\r\n').slice(1).map(l => l.split(',')[1]));
   assert.deepEqual(check.map(f => f.rows.slice(1).map(r => r[1])), uploadNames);
   upload.forEach(f => f.text.trimEnd().split('\r\n').forEach(l => assert.equal(l.split(',').length, 8, '申込用は全行8列')));
-  assert.deepEqual(check[1].rows, [['No', '受取人', 'ニックネーム', '商品名', '数量', '注文番号'], [1, '試験 太郎41', '購入者41', '試験商品 ×2', 2, 'order_T41']]);
-  assert.deepEqual(core.buildCheckTables([order(1, { products: [], quantity: 0 })])[0].rows[1].slice(3, 5), ['(商品名未取得)', '不明']);
+  assert.deepEqual(check[1].rows, [['No', '受取人', '郵便番号', '住所', 'ニックネーム', '商品名', '数量', '注文番号'], [1, '試験 太郎41', '100-0001', '東京都千代田区千代田1-1', '購入者41', '試験商品 ×2', 2, 'order_T41']]);
+  assert.deepEqual(core.buildCheckTables([order(1, { postal: '1000001', address: '東京都千代田区千代田1-1\n試験ビル101' })])[0].rows[1].slice(2, 4), ['100-0001', '東京都千代田区千代田1-1 試験ビル101']);
+  assert.deepEqual(core.buildCheckTables([order(1, { products: [], quantity: 0 })])[0].rows[1].slice(5, 7), ['(商品名未取得)', '不明']);
 });
 
 test('確認用Excel: 列幅を中身に合わせ、特殊文字と「=」で始まる名前を文字列として書く', () => {
